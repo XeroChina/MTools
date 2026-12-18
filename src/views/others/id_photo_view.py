@@ -126,8 +126,14 @@ class IDPhotoView(ModelToolView):
         if self.config_service:
             data_dir = self.config_service.get_data_dir()
         else:
-            from utils.file_utils import get_app_root
-            data_dir = get_app_root() / "storage" / "data"
+            from utils.portable import get_portable_data_dir
+
+            pdir = get_portable_data_dir()
+            if pdir is not None:
+                data_dir = pdir
+            else:
+                from utils.file_utils import get_app_root
+                data_dir = get_app_root() / "storage" / "data"
         
         if model_type == "background":
             key = model_key or self.current_bg_model_key
@@ -701,8 +707,14 @@ class IDPhotoView(ModelToolView):
         if self.config_service:
             temp_dir = self.config_service.get_temp_dir()
         else:
-            from utils.file_utils import get_app_root
-            temp_dir = get_app_root() / "storage" / "temp"
+            from utils.portable import get_portable_data_dir
+
+            pdir = get_portable_data_dir()
+            if pdir is not None:
+                temp_dir = pdir / "temp"
+            else:
+                from utils.file_utils import get_app_root
+                temp_dir = get_app_root() / "storage" / "temp"
         temp_dir.mkdir(parents=True, exist_ok=True)
         
         session_id = str(uuid.uuid4())[:8]

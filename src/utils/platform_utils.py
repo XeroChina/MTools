@@ -499,8 +499,16 @@ def get_real_executable_path():
     from pathlib import Path
     import os
 
-    # 方式 1: Windows API 直接取当前进程 exe
+    # 方式 1: Windows API 直接取当前进程 exe（优先识别便携版根目录 Launcher）
     if sys.platform == "win32":
+        launcher_env = os.environ.get("MTOOLS_LAUNCHER_EXE", "").strip()
+        if launcher_env:
+            try:
+                lp = Path(launcher_env)
+                if lp.is_file():
+                    return lp
+            except Exception:
+                pass
         try:
             import ctypes
             from ctypes import wintypes
@@ -516,6 +524,8 @@ def get_real_executable_path():
             if length > 0:
                 p = Path(buf.value)
                 if p.exists():
+                    if p.parent.name.lower() == "program" and (p.parent.parent / p.name).is_file():
+                        return p.parent.parent / p.name
                     return p
         except Exception:
             pass
@@ -589,9 +599,13 @@ _RELAUNCH_STRIP_ENV_PREFIXES = (
     "_MEI",
     "PYINSTALLER_",
     "NUITKA_",
+    "MTOOLS_PORTABLE",
 )
 
 _RELAUNCH_STRIP_ENV_KEYS = {
+    "MTOOLS_DATA_DIR",
+    "MTOOLS_LAUNCHER_EXE",
+    "MTOOLS_APP_ROOT",
     "PYTHONHOME",
     "PYTHONPATH",
     "PYTHONEXECUTABLE",

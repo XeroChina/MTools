@@ -417,7 +417,10 @@ class AutoUpdater:
         """
         expected_lower = expected_name.lower()
 
-        # 1) 精确名称匹配
+        # 1) 精确名称匹配（先查顶层，避免匹配到 Program/ 内部主程序而非根目录 Launcher）
+        for exe in search_dir.glob("*.exe"):
+            if exe.name.lower() == expected_lower:
+                return exe
         for exe in search_dir.rglob("*.exe"):
             if exe.name.lower() == expected_lower:
                 return exe
@@ -517,19 +520,22 @@ class AutoUpdater:
         extract_root: Path,
         target_dir: Path,
         exe_name: str,
+        sync_dir: Optional[Path] = None,
     ) -> str:
         """生成 UTF-8 PowerShell 自动更新与唤醒脚本。
 
         解决旧版 update.bat 的五大顽疾：
         1. 脚本置于系统临时根目录而非 extract_root 内，彻底杜绝清理临时目录时自删导致后续启动命令丢失；
         2. CREATE_NO_WINDOW 下 timeout/pause 立即报错退出导致未等进程释放句柄就 xcopy 失败中止；
-        3. 按更新包实际顶层条目镜像同步（robocopy /MIR + 重试兜底），既清理旧 .pyc 又保留用户便携目录（如 tools/、models/）；
+        3. 按更新包实际顶层条目镜像同步（robocopy /MIR + 重试兜底），既清理旧 .pyc 又保留用户便携目录（如 Data/、tools/、models/）；
         4. 彻底剥离 FLET_DART_BRIDGE_PORT / SERIOUS_PYTHON_* / PYTHONHOME 等环境变量，防止 Flet 1.0.5 putIfAbsent 复用死端口；
         5. Start-Process Normal 窗口模式 + WScript.Shell + explorer.exe 三级兜底唤醒新版。
         """
+        effective_sync_dir = sync_dir if sync_dir is not None else target_dir
         q_source = cls._ps_quote(str(actual_source))
         q_extract_root = cls._ps_quote(str(extract_root))
         q_target = cls._ps_quote(str(target_dir))
+        q_sync = cls._ps_quote(str(effective_sync_dir))
         q_exe_name = cls._ps_quote(exe_name)
 
         return f"""# MTools Windows Auto-Updater
@@ -538,6 +544,7 @@ $OldPid = {int(old_pid)}
 $ActualSource = {q_source}
 $ExtractRoot = {q_extract_root}
 $TargetDir = {q_target}
+$SyncTargetDir = {q_sync}
 $ExeName = {q_exe_name}
 $TargetExe = Join-Path $TargetDir $ExeName
 $ExeStem = [System.IO.Path]::GetFileNameWithoutExtension($ExeName)
@@ -603,8 +610,8 @@ if ($sourceItems.Count -eq 0) {{
     Write-UpdateLog "ERROR: Source directory is empty: $ActualSource"
     exit 1
 }}
-if (-not (Test-Path -LiteralPath $TargetDir)) {{
-    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+if (-not (Test-Path -LiteralPath $SyncTargetDir)) {{
+    New-Item -ItemType Directory -Path $SyncTargetDir -Force | Out-Null
 }}
 
 function Clear-ReadOnlyTree([string]$RootPath) {{
@@ -676,9 +683,9 @@ function Copy-BundleFile([string]$SrcFile, [string]$DstFile) {{
 Write-UpdateLog "[2/4] Syncing bundle directories and files..."
 $copyFailed = $false
 
-# 先同步子目录（app / site-packages / Lib / DLLs / data 等），再同步普通文件，最后写入主程序 exe
-foreach ($dirItem in ($sourceItems | Where-Object {{ $_.PSIsContainer }})) {{
-    $dstSubDir = Join-Path $TargetDir $dirItem.Name
+# 先同步子目录（Program / app / site-packages / Lib / DLLs / data 等，绝不镜像覆盖用户 Data 目录），再同步普通文件，最后写入主程序 exe
+foreach ($dirItem in ($sourceItems | Where-Object {{ $_.PSIsContainer -and $_.Name -ine 'Data' }})) {{
+    $dstSubDir = Join-Path $SyncTargetDir $dirItem.Name
     if (-not (Sync-BundleDirectory $dirItem.FullName $dstSubDir)) {{
         Write-UpdateLog "ERROR: Failed to sync directory $($dirItem.Name)"
         $copyFailed = $true
@@ -691,7 +698,7 @@ if (-not $copyFailed) {{
     $nonExeFiles = @($fileItems | Where-Object {{ $_.Name -ine $ExeName }})
     $exeFiles = @($fileItems | Where-Object {{ $_.Name -ieq $ExeName }})
     foreach ($fileItem in ($nonExeFiles + $exeFiles)) {{
-        $dstFile = Join-Path $TargetDir $fileItem.Name
+        $dstFile = Join-Path $SyncTargetDir $fileItem.Name
         if (-not (Copy-BundleFile $fileItem.FullName $dstFile)) {{
             Write-UpdateLog "ERROR: Failed to copy file $($fileItem.Name)"
             $copyFailed = $true
@@ -708,6 +715,7 @@ if ($copyFailed) {{
 Write-UpdateLog "[3/4] Scrubbing inherited runtime environment variables..."
 $stripPrefixes = @('FLET_', 'SERIOUS_PYTHON_', '_MEI', 'PYINSTALLER_', 'NUITKA_')
 $stripExact = @(
+    'MTOOLS_PORTABLE', 'MTOOLS_PORTABLE_ROOT', 'MTOOLS_DATA_DIR', 'MTOOLS_LAUNCHER_EXE', 'MTOOLS_APP_ROOT',
     'PYTHONHOME', 'PYTHONPATH', 'PYTHONEXECUTABLE', 'PYTHONINSPECT',
     'PYTHONNOUSERSITE', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE',
     'VIRTUAL_ENV', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', '__PYVENV_LAUNCHER__',
@@ -799,6 +807,7 @@ exit 0
         extract_root: Path,
         target_dir: Path,
         exe_name: str,
+        sync_dir: Optional[Path] = None,
     ) -> str:
         """当极端精简系统不存在 powershell.exe 时使用的无控制台安全批处理兜底脚本。
 
@@ -806,6 +815,7 @@ exit 0
         和 ``pause``（后台无控制台会挂起或直接触发 EOF 中止），并且脚本必须存放在
         ``extract_root`` 之外，避免清理临时目录时自删脚本导致后续启动语句被截断。
         """
+        effective_sync_dir = sync_dir if sync_dir is not None else target_dir
         return f'''@echo off
 chcp 65001 >nul
 setlocal EnableExtensions
@@ -820,10 +830,17 @@ ping 127.0.0.1 -n 2 >nul
 :old_exited
 
 for /d %%D in ("{actual_source}\\*") do (
-    robocopy "%%~fD" "{target_dir}\\%%~nxD" /MIR /R:6 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    if /I not "%%~nxD"=="Data" (
+        robocopy "%%~fD" "{effective_sync_dir}\\%%~nxD" /MIR /R:6 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+    )
 )
-robocopy "{actual_source}" "{target_dir}" *.* /LEV:1 /R:8 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+robocopy "{actual_source}" "{effective_sync_dir}" *.* /LEV:1 /R:8 /W:1 /NFL /NDL /NJH /NJS /NP >nul
 
+set "MTOOLS_PORTABLE="
+set "MTOOLS_PORTABLE_ROOT="
+set "MTOOLS_DATA_DIR="
+set "MTOOLS_LAUNCHER_EXE="
+set "MTOOLS_APP_ROOT="
 set "FLET_DART_BRIDGE_PORT="
 set "FLET_DART_BRIDGE_EXIT_PORT="
 set "FLET_ASSETS_DIR="
@@ -864,6 +881,12 @@ exit /b 0
             actual_source = source_dir
             main_exe = target_dir / expected_name
 
+        sync_dir = target_dir
+        if is_patch and _is_packaged_app():
+            pkg_app = resolve_packaged_app_dir()
+            if pkg_app is not None:
+                sync_dir = pkg_app.parent
+
         exe_name = main_exe.name
         old_pid = os.getpid()
         extract_root = source_dir.parent
@@ -886,6 +909,7 @@ exit /b 0
                 extract_root=extract_root,
                 target_dir=target_dir,
                 exe_name=exe_name,
+                sync_dir=sync_dir,
             )
             # Windows PowerShell 5.1 依赖 UTF-8 BOM 才能在任意系统代码页下无损解析中文与特殊字符路径
             with open(script_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
@@ -909,6 +933,7 @@ exit /b 0
                 extract_root=extract_root,
                 target_dir=target_dir,
                 exe_name=exe_name,
+                sync_dir=sync_dir,
             )
             # 统一 UTF-8（无 BOM）+ 脚本首行 chcp 65001：mbcs(ANSI) 与 cmd 读取批处理所用的 OEM 代码页在非中文系统上不一致，
             # 会导致含非 ASCII 字符的安装路径被解析错误

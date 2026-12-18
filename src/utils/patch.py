@@ -28,6 +28,46 @@ except Exception:
 # 屏蔽 libpng 警告
 warnings.filterwarnings("ignore", message=".*iCCP.*")
 
+# ===== 便携模式早期环境绑定（必须在导入 flet / tempfile / HF 等库之前） =====
+def _setup_portable_environment():
+    """在便携模式下将 TEMP/TMP 与各类第三方缓存环境变量重定向至 Data/ 目录。"""
+    try:
+        from utils.portable import get_portable_data_dir
+
+        data_dir = get_portable_data_dir(create=True)
+        if data_dir is None:
+            return
+
+        for sub in ("temp", "cache", "logs", "flet_storage"):
+            (data_dir / sub).mkdir(parents=True, exist_ok=True)
+
+        temp_str = str(data_dir / "temp")
+        os.environ["TEMP"] = temp_str
+        os.environ["TMP"] = temp_str
+        os.environ["TMPDIR"] = temp_str
+        import tempfile as _tempfile
+        _tempfile.tempdir = temp_str
+
+        cache_root = data_dir / "cache"
+        os.environ.setdefault("HF_HOME", str(cache_root / "huggingface"))
+        os.environ.setdefault("MODELSCOPE_CACHE", str(cache_root / "modelscope"))
+        os.environ.setdefault("TORCH_HOME", str(cache_root / "torch"))
+        os.environ.setdefault("XDG_CACHE_HOME", str(cache_root))
+        os.environ.setdefault("XDG_DATA_HOME", str(data_dir))
+        os.environ.setdefault("XDG_CONFIG_HOME", str(data_dir))
+        os.environ.setdefault("MPLCONFIGDIR", str(cache_root / "matplotlib"))
+        os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_root / "tiktoken"))
+
+        try:
+            os.chdir(str(data_dir))
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
+_setup_portable_environment()
+
 # ===== 设置 ONNX Runtime 环境变量（必须在导入 onnxruntime 之前） =====
 # 设置日志级别，避免程序退出时的 "DefaultLogger has not been registered" 错误
 os.environ['ORT_LOG_LEVEL'] = '3'  # 3 = Error (只显示错误)

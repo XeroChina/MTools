@@ -93,13 +93,18 @@ def wrap_dropzone(content: Any, on_dropped: Any, *, expand: bool = False) -> Any
 def get_app_root() -> Path:
     """获取应用程序根目录。
     
-    - 如果是打包程序(.exe)：返回可执行文件所在目录
+    - 如果是打包程序(.exe)：返回安装根目录（便携版为根目录而非 Program/）
     - 如果是开发模式：返回项目根目录（src的父目录）
     
     Returns:
         应用程序根目录路径
     """
     if is_packaged_app():
+        from utils.portable import get_app_install_root
+
+        root = get_app_install_root()
+        if root is not None:
+            return root
         # 打包后的可执行文件，返回 exe 所在目录
         return Path(sys.argv[0]).parent
     else:
@@ -697,7 +702,12 @@ def create_desktop_shortcut() -> Tuple[bool, str]:
         
         # 查找图标（基于真实 exe 所在目录，而不是入口脚本目录）
         icon_path = None
-        for icon_name in ["icon.ico", "assets/icon.ico", "data/flutter_assets/assets/icon.ico"]:
+        for icon_name in [
+            "icon.ico",
+            "assets/icon.ico",
+            "data/flutter_assets/assets/icon.ico",
+            "Program/data/flutter_assets/assets/icon.ico",
+        ]:
             test_path = app_dir / icon_name
             if test_path.exists():
                 icon_path = test_path

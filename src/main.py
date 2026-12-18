@@ -226,7 +226,9 @@ def main(page: ft.Page) -> None:
     if _should_show_official_group(config_service):
         _show_official_group_notice(page, config_service)
     else:
-        _check_desktop_shortcut(page, config_service)
+        from utils.portable import is_portable_mode
+        if not is_portable_mode():
+            _check_desktop_shortcut(page, config_service)
         _check_macos_applications(page, config_service)
 
     _win_save_timer: list[Optional[threading.Timer]] = [None]
@@ -673,7 +675,15 @@ if __name__ == "__main__":
     from pathlib import Path
 
     def _get_crash_log_path() -> Path:
-        """获取崩溃日志路径（使用 ASCII 安全的系统目录）。"""
+        """获取崩溃日志路径（便携模式下定位到 Data/logs，否则使用 ASCII 安全的系统目录）。"""
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            crash_dir = portable_dir / "logs"
+            crash_dir.mkdir(parents=True, exist_ok=True)
+            return crash_dir / "crash.log"
+
         system = platform.system()
         if system == "Windows":
             base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))

@@ -37,12 +37,16 @@ class SettingsStorageMixin:
             weight=ft.FontWeight.W_600,
         )
         
+        from utils.portable import is_portable_mode
+
+        portable_active = is_portable_mode()
+
         # 当前数据目录显示
         current_dir: Path = self.config_service.get_data_dir()
         default_dir: Path = self.config_service._get_default_data_dir()
         
         # 实际检查目录是否为默认目录
-        is_custom: bool = (current_dir != default_dir)
+        is_custom: bool = False if portable_active else (current_dir != default_dir)
         
         # 如果配置与实际不符，更新配置
         config_is_custom = self.config_service.get_config_value("use_custom_dir", False)
@@ -76,6 +80,7 @@ class SettingsStorageMixin:
                 tight=True, spacing=PADDING_MEDIUM,
             ),
             value="custom" if is_custom else "default",
+            disabled=portable_active,
             on_change=self._on_dir_type_change,
         )
         
@@ -84,7 +89,7 @@ class SettingsStorageMixin:
             content="浏览...",
             icon=ft.Icons.FOLDER_OPEN,
             on_click=self._on_browse_click,
-            disabled=not is_custom,
+            disabled=portable_active or (not is_custom),
         )
         
         self.browse_button: ft.Button = browse_button
@@ -96,13 +101,18 @@ class SettingsStorageMixin:
             on_click=self._on_open_dir_click,
         )
         
+        storage_hint = (
+            "当前已激活便携模式（根目录存在 portable 标志文件），所有用户数据固定存储在 Data 子文件夹中。"
+            if portable_active
+            else "模型、处理结果和临时文件共用数据目录。请选择空间充足的独立目录。"
+        )
+
         return ft.Container(ft.Column([
             section_title,
             ft.Row([self.dir_type_radio, browse_button, open_dir_button], spacing=10, wrap=True),
             self.data_dir_text,
             self.models_dir_text,
-            ft.Text("模型、处理结果和临时文件共用数据目录。请选择空间充足的独立目录。",
-                    size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Text(storage_hint, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
             ft.Divider(height=12, color=ft.Colors.OUTLINE_VARIANT),
             ft.Row([
                 ft.Text("配置备份", size=16, weight=ft.FontWeight.W_600),

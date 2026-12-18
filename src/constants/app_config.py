@@ -24,7 +24,7 @@ OFFICIAL_QQ_GROUP: Final[str] = "1029212047"
 BUILD_CUDA_VARIANT: Final[str] = "none"  # 默认为标准版，构建时会被替换
 
 # GitHub 仓库配置
-GITHUB_OWNER: Final[str] = "HG-ha"
+GITHUB_OWNER: Final[str] = "XeroChina"
 GITHUB_REPO: Final[str] = "MTools"
 GITHUB_API_URL: Final[str] = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL: Final[str] = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases"

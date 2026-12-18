@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 if sys.stdout.encoding != "utf-8":
@@ -620,6 +621,151 @@ def _patch_serious_python_compileall() -> None:
     print("  [pre-build] serious_python compileall: 已修补管道死锁 ✓")
 
 
+_OLD_TEMPLATE_STORAGE_BLOCK = """\
+    var appDataPath = path.join(
+        (await path_provider.getApplicationSupportDirectory()).path, "data");
+    if (!await Directory(appDataPath).exists()) {
+      await Directory(appDataPath).create(recursive: true);
+    }
+    Directory.current = appDataPath;
+
+    // FLET_APP_STORAGE_CACHE — regenerable; the OS may purge it.
+    var appCachePath = (await path_provider.getApplicationCacheDirectory()).path;
+    // FLET_APP_STORAGE_TEMP — volatile OS temp; may vanish between launches.
+    var appTempPath = (await path_provider.getTemporaryDirectory()).path;
+
+    environmentVariables.putIfAbsent("FLET_APP_STORAGE_DATA", () => appDataPath);
+    environmentVariables.putIfAbsent(
+        "FLET_APP_STORAGE_CACHE", () => appCachePath);
+    environmentVariables.putIfAbsent("FLET_APP_STORAGE_TEMP", () => appTempPath);
+
+    outLogFilename = path.join(appCachePath, "console.log");
+    environmentVariables.putIfAbsent("FLET_APP_CONSOLE", () => outLogFilename);"""
+
+_NEW_TEMPLATE_STORAGE_BLOCK = """\
+    String? portableDataRoot = environmentVariables["MTOOLS_DATA_DIR"];
+    if ((portableDataRoot == null || portableDataRoot.isEmpty) &&
+        environmentVariables["MTOOLS_PORTABLE"] != "0") {
+      final exeDir = File(Platform.resolvedExecutable).parent;
+      final rootCandidate =
+          path.basename(exeDir.path).toLowerCase() == "program"
+              ? exeDir.parent
+              : exeDir;
+      if (await File(path.join(rootCandidate.path, "portable")).exists()) {
+        portableDataRoot = path.join(rootCandidate.path, "Data");
+        environmentVariables["MTOOLS_PORTABLE"] = "1";
+        environmentVariables["MTOOLS_PORTABLE_ROOT"] = rootCandidate.path;
+        environmentVariables["MTOOLS_DATA_DIR"] = portableDataRoot;
+      }
+    }
+
+    var appDataPath = environmentVariables["FLET_APP_STORAGE_DATA"];
+    if (appDataPath == null || appDataPath.isEmpty) {
+      appDataPath = (portableDataRoot != null && portableDataRoot.isNotEmpty)
+          ? path.join(portableDataRoot, "flet_storage")
+          : path.join(
+              (await path_provider.getApplicationSupportDirectory()).path,
+              "data");
+    }
+    if (!await Directory(appDataPath).exists()) {
+      await Directory(appDataPath).create(recursive: true);
+    }
+    Directory.current = appDataPath;
+
+    var appCachePath = environmentVariables["FLET_APP_STORAGE_CACHE"];
+    if (appCachePath == null || appCachePath.isEmpty) {
+      appCachePath = (portableDataRoot != null && portableDataRoot.isNotEmpty)
+          ? path.join(portableDataRoot, "cache")
+          : (await path_provider.getApplicationCacheDirectory()).path;
+    }
+    if (!await Directory(appCachePath).exists()) {
+      await Directory(appCachePath).create(recursive: true);
+    }
+
+    var appTempPath = environmentVariables["FLET_APP_STORAGE_TEMP"];
+    if (appTempPath == null || appTempPath.isEmpty) {
+      appTempPath = (portableDataRoot != null && portableDataRoot.isNotEmpty)
+          ? path.join(portableDataRoot, "temp")
+          : (await path_provider.getTemporaryDirectory()).path;
+    }
+    if (!await Directory(appTempPath).exists()) {
+      await Directory(appTempPath).create(recursive: true);
+    }
+
+    environmentVariables["FLET_APP_STORAGE_DATA"] = appDataPath;
+    environmentVariables["FLET_APP_STORAGE_CACHE"] = appCachePath;
+    environmentVariables["FLET_APP_STORAGE_TEMP"] = appTempPath;
+
+    var presetConsole = environmentVariables["FLET_APP_CONSOLE"];
+    if (presetConsole != null && presetConsole.isNotEmpty) {
+      outLogFilename = presetConsole;
+    } else if (portableDataRoot != null && portableDataRoot.isNotEmpty) {
+      outLogFilename = path.join(portableDataRoot, "logs", "console.log");
+    } else {
+      outLogFilename = path.join(appCachePath, "console.log");
+    }
+    final outLogParent = File(outLogFilename).parent;
+    if (!await outLogParent.exists()) {
+      await outLogParent.create(recursive: true);
+    }
+    environmentVariables["FLET_APP_CONSOLE"] = outLogFilename;"""
+
+
+def _patch_flet_build_template_storage(tpl_zip: Path | None = None) -> bool:
+    """修补 Flet 构建模板中的 main.dart，避免便携模式下仍调用 path_provider 写入宿主 AppData。"""
+    if tpl_zip is None:
+        try:
+            import flet.version
+            from flet_cli.commands.build_base import DEFAULT_TEMPLATE_URL
+            from flet_cli.utils.template_cache import get_cached_template_zip
+        except ImportError:
+            print("  [pre-build] flet_cli 未安装，跳过模板存储路径修补")
+            return False
+
+        ver = flet.version.flet_version
+        tpl_zip = get_cached_template_zip(DEFAULT_TEMPLATE_URL.format(version=ver), ver)
+
+    if not tpl_zip.is_file():
+        raise RuntimeError(f"未找到 Flet 构建模板压缩包: {tpl_zip}")
+
+    with zipfile.ZipFile(tpl_zip, "r") as zin:
+        main_dart_entries = [name for name in zin.namelist() if name.endswith("/lib/main.dart") or name == "lib/main.dart"]
+        if not main_dart_entries:
+            raise RuntimeError(f"Flet 构建模板中未找到 lib/main.dart: {tpl_zip}")
+        target_entry = main_dart_entries[0]
+        raw_text = zin.read(target_entry).decode("utf-8")
+
+    normalized_text = raw_text.replace("\r\n", "\n")
+    if "MTOOLS_DATA_DIR" in normalized_text:
+        print("  [pre-build] flet-build-template 存储重定向: 已是最新，跳过")
+        return False
+
+    if _OLD_TEMPLATE_STORAGE_BLOCK not in normalized_text:
+        raise RuntimeError(f"Flet 构建模板 {target_entry} 存储初始化代码与预期不一致，无法修补")
+
+    patched_text = normalized_text.replace(_OLD_TEMPLATE_STORAGE_BLOCK, _NEW_TEMPLATE_STORAGE_BLOCK, 1)
+    if "\r\n" in raw_text:
+        patched_text = patched_text.replace("\n", "\r\n")
+
+    tmp_zip = tpl_zip.with_name(f"{tpl_zip.name}.tmp.{os.getpid()}")
+    try:
+        with zipfile.ZipFile(tpl_zip, "r") as zin, zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = patched_text.encode("utf-8") if item.filename == target_entry else zin.read(item.filename)
+                new_info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                new_info.compress_type = item.compress_type
+                new_info.external_attr = item.external_attr
+                new_info.create_system = item.create_system
+                zout.writestr(new_info, data)
+        os.replace(tmp_zip, tpl_zip)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
+
+    print("  [pre-build] flet-build-template 存储重定向: 已修补 ✓")
+    return True
+
+
 def run_flet_build(args: list[str]) -> int:
     """运行 flet build 并在失败时尝试修补后重试。"""
     args = _ensure_python_312(_ensure_macos_arm64_arch(list(args)))
@@ -632,6 +778,7 @@ def run_flet_build(args: list[str]) -> int:
     print(f"命令: flet build {' '.join(args)}")
     print()
     _patch_serious_python_compileall()
+    _patch_flet_build_template_storage()
 
     # 清除上次构建残留，防止 flet build 误判 site-packages 已就绪而跳过安装
     build_dir = PROJECT_ROOT / "build"

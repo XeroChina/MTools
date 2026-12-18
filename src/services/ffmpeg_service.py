@@ -195,6 +195,14 @@ class FFmpegService:
         if self.config_service:
             return self.config_service.get_temp_dir()
         
+        from utils.portable import get_portable_data_dir
+
+        pdir = get_portable_data_dir()
+        if pdir is not None:
+            temp_dir = pdir / "temp"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            return temp_dir
+
         # 回退到默认临时目录
         temp_dir = self.app_root / "storage" / "temp"
         temp_dir.mkdir(parents=True, exist_ok=True)

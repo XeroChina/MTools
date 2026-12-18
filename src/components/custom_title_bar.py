@@ -45,6 +45,12 @@ def _get_icon_abs_path() -> str:
     Returns:
         图标文件的绝对路径
     """
+    flet_assets = os.environ.get("FLET_ASSETS_DIR", "").strip()
+    if flet_assets:
+        p = Path(flet_assets) / "icon.png"
+        if p.is_file():
+            return str(p)
+
     # 尝试从源代码目录查找
     path = Path(__file__).parent.parent / "assets" / "icon.png"
     if path.exists():

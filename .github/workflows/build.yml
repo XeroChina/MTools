@@ -9,7 +9,7 @@ on:
         required: false
         default: false
         type: boolean
-  
+
   # 推送标签时自动触发（会创建 Release）
   push:
     tags:
@@ -34,66 +34,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Windows 标准版（DirectML）
+          # 仅编译 Windows 64位便携版（DirectML 通用 GPU 加速）
           - os: windows-latest
             platform: Windows
             flet_platform: windows
             arch: amd64
             artifact_ext: .zip
             cuda_variant: none
-          # Windows CUDA 版（需要额外安装 CUDA）
-          - os: windows-latest
-            platform: Windows
-            flet_platform: windows
-            arch: amd64
-            artifact_ext: .zip
-            cuda_variant: cuda
-          # Windows CUDA Full 版（内置 CUDA 和 cuDNN）
-          - os: windows-latest
-            platform: Windows
-            flet_platform: windows
-            arch: amd64
-            artifact_ext: .zip
-            cuda_variant: cuda_full
-          # macOS (Apple Silicon)
-          - os: macos-latest
-            platform: Darwin
-            flet_platform: macos
-            arch: arm64
-            artifact_ext: .tar.gz
-            cuda_variant: none
-          # macOS (Intel) 镜像有问题，暂时禁用
-          # - os: macos-15
-          #   platform: Darwin
-          #   flet_platform: macos
-          #   arch: amd64
-          #   artifact_ext: .tar.gz
-          #   cuda_variant: none
-          # Linux 标准版（CPU）
-          - os: ubuntu-22.04
-            platform: Linux
-            flet_platform: linux
-            arch: amd64
-            artifact_ext: .tar.gz
-            cuda_variant: none
-          # Linux CUDA 版（需要额外安装 CUDA）
-          - os: ubuntu-22.04
-            platform: Linux
-            flet_platform: linux
-            arch: amd64
-            artifact_ext: .tar.gz
-            cuda_variant: cuda
-          # Linux CUDA Full 版（内置 CUDA 和 cuDNN）
-          # 使用 .tar.xz：gzip 会略超 GitHub Release 2GiB 上限
-          - os: ubuntu-22.04
-            platform: Linux
-            flet_platform: linux
-            arch: amd64
-            artifact_ext: .tar.xz
-            cuda_variant: cuda_full
 
     runs-on: ${{ matrix.os }}
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -116,33 +66,6 @@ jobs:
                   f"got {sys.version_info.major}.{sys.version_info.minor}"
               )
 
-      # ========== 平台依赖安装 ==========
-
-      - name: Install macOS build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          # CocoaPods（Flet macOS 构建需要）
-          # 仅构建 arm64（见 pyproject [tool.flet.macos]），无需 Rosetta
-          gem install cocoapods || true
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          # Flet 1.0 / Flutter Linux 桌面编译依赖。缺 lld 会在链接阶段失败。
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            binutils clang cmake llvm lld ninja-build pkg-config \
-            libgtk-3-dev libsecret-1-0 libsecret-1-dev libunwind-dev \
-            gstreamer1.0-alsa gstreamer1.0-gl gstreamer1.0-gtk3 gstreamer1.0-libav \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-ugly gstreamer1.0-pulseaudio gstreamer1.0-qt5 \
-            gstreamer1.0-tools gstreamer1.0-x \
-            libasound2-dev libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
-            libmpv-dev mpv
-
-      # Windows 无需额外安装（Visual Studio 已预装）
-
       # ========== 安装 flet-cli ==========
 
       - name: Install flet-cli
@@ -152,12 +75,7 @@ jobs:
 
       # ========== CUDA 变体处理 ==========
 
-      - name: Prepare CUDA variant
-        if: matrix.cuda_variant != 'none'
-        run: python scripts/prepare_cuda_variant.py ${{ matrix.cuda_variant }}
-
       - name: Write CUDA variant to config
-        if: matrix.cuda_variant == 'none'
         run: python scripts/prepare_cuda_variant.py none
 
       # ========== 获取版本号 ==========
@@ -168,27 +86,34 @@ jobs:
         run: |
           import os
           import re
-          
+
           with open('src/constants/app_config.py', 'r', encoding='utf-8') as f:
               content = f.read()
-          
+
           match = re.search(r'APP_VERSION.*?["\'](.+?)["\']', content)
           version = match.group(1) if match else '0.0.0'
-          
+
           # 提取纯数字版本（用于 build-version）
           clean_version = re.split(r'[-+]', version)[0]
-          # 确保是 x.y.z 格式
           parts = clean_version.split('.')
           while len(parts) < 3:
               parts.append('0')
           build_version = '.'.join(parts[:3])
-          
+
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'version={version}\n')
               f.write(f'build_version={build_version}\n')
-          
+
           print(f'Version: {version}')
           print(f'Build Version: {build_version}')
+
+      # ========== 编译根目录原生便携启动器 (需在删除 icon.ico 之前) ==========
+
+      - name: Build portable root launcher (Windows x64)
+        shell: python
+        run: |
+          import subprocess, sys
+          subprocess.run([sys.executable, "scripts/build_launcher.py", "--out", "build/launcher/MTools.exe"], check=True)
 
       # ========== Flet Build ==========
 
@@ -198,31 +123,22 @@ jobs:
         run: rm -f src/assets/icon.icns src/assets/icon.ico
 
       - name: Build with Flet
-        run: |
-          EXTRA_ARGS=()
-          if [ "${{ matrix.flet_platform }}" = "macos" ]; then
-            # 与发布产物 Darwin_arm64 一致，跳过 x86_64 依赖安装
-            EXTRA_ARGS+=(--arch arm64)
-          fi
-          python flet_build.py ${{ matrix.flet_platform }} --verbose --no-rich-output --yes --build-version=${{ steps.version.outputs.build_version }} --build-number=${{ github.run_number }} "${EXTRA_ARGS[@]}"
         shell: bash
+        run: |
+          python flet_build.py windows --verbose --no-rich-output --yes --build-version=${{ steps.version.outputs.build_version }} --build-number=${{ github.run_number }}
 
       - name: Bundle pywin32 runtime files (Windows)
-        if: runner.os == 'Windows'
         shell: python
         run: |
           import site
           import shutil
           import subprocess
           from pathlib import Path
-          
+
           build_root = Path("build/windows")
           if not build_root.exists():
               raise SystemExit("build/windows not found")
-          
-          # pywin32 311+ 不再提供 pythoncom.py；扩展模块是 pythoncom312.dll。
-          # 不能再用 pythoncom.py 判断 site-packages，否则实际构建已成功也会
-          # 在后处理阶段误报失败。
+
           site_packages_targets = sorted(
               (p for p in build_root.rglob("site-packages") if p.is_dir()),
               key=lambda p: (
@@ -236,26 +152,21 @@ jobs:
 
           target_sp = site_packages_targets[0]
           print(f"Target site-packages: {target_sp}")
-          
+
           candidate_dirs = []
-          
-          # 1) 优先从构建产物内部查找（最可靠）
           target_pywin32 = target_sp / "pywin32_system32"
           if target_pywin32.exists():
               candidate_dirs.append(target_pywin32)
-          
-          # 2) 其次从构建目录其他位置查找
+
           for p in build_root.rglob("pywin32_system32"):
               if p.exists() and p not in candidate_dirs:
                   candidate_dirs.append(p)
-          
-          # 3) 再尝试从 runner Python 环境查找
+
           for p in site.getsitepackages() + [site.getusersitepackages()]:
               pywin32_dir = Path(p) / "pywin32_system32"
               if pywin32_dir.exists() and pywin32_dir not in candidate_dirs:
                   candidate_dirs.append(pywin32_dir)
-          
-          # 4) 如果还没有，动态安装 pywin32 再查一次
+
           if not candidate_dirs:
               print("pywin32_system32 not found, installing pywin32...")
               subprocess.check_call(["python", "-m", "pip", "install", "pywin32>=311"])
@@ -263,7 +174,7 @@ jobs:
                   pywin32_dir = Path(p) / "pywin32_system32"
                   if pywin32_dir.exists() and pywin32_dir not in candidate_dirs:
                       candidate_dirs.append(pywin32_dir)
-          
+
           copied = []
           for src_dir in candidate_dirs:
               for pattern in ("pywintypes*.dll", "pythoncom*.dll"):
@@ -271,41 +182,35 @@ jobs:
                       dst = target_sp / src.name
                       shutil.copy2(src, dst)
                       copied.append(dst.name)
-          
+
           if not copied:
               print("WARNING: No pywin32 runtime DLLs copied. Build will continue.")
               raise SystemExit(0)
-          
+
           print("Copied pywin32 runtime files:")
           for name in sorted(set(copied)):
               print(f" - {name}")
-      
+
       - name: Normalize executable name casing (Windows)
-        if: runner.os == 'Windows'
         shell: python
         run: |
           from pathlib import Path
-          
+
           build_root = Path("build/windows")
           candidates = list(build_root.rglob("mtools.exe"))
           if not candidates:
               print("No mtools.exe found, skip")
               raise SystemExit(0)
-          
+
           for src in candidates:
               dst = src.with_name("MTools.exe")
-              # Windows 文件系统通常大小写不敏感，需要中间名
               tmp = src.with_name("mtools_tmp.exe")
               src.rename(tmp)
               tmp.rename(dst)
               print(f"Renamed: {src} -> {dst}")
 
-      # ========== 合并 UTF-8 与 PerMonitorV2 高分屏清单到 exe (Windows) ==========
-      # 1. serious_python 用窄字符串 API 处理路径，需 activeCodePage=UTF-8 避免中文路径损坏 (Flet #5195)
-      # 2. 必须通过 -inputresource 合并（而非覆盖）并显式保留 PerMonitorV2 DPI 声明，
-      #    否则会抹掉 Flutter 原生 runner.exe.manifest，导致 Windows 125%/150%/200% 缩放发虚或缩成 100% (Issue #38 / #40)
-      - name: Embed UTF-8 & DPI manifest into exe (Windows)
-        if: runner.os == 'Windows'
+      # ========== 合并 UTF-8 与 PerMonitorV2 高分屏清单到内部 exe (Windows) ==========
+      - name: Embed UTF-8 & DPI manifest into inner exe (Windows)
         shell: python
         run: |
           import re
@@ -319,7 +224,6 @@ jobs:
               print("MTools.exe not found, skip")
               raise SystemExit(0)
 
-          # 查找 mt.exe（Windows SDK 工具，不在 PATH 中）
           mt_exe = None
           kits_root = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")
           if kits_root.is_dir():
@@ -332,7 +236,6 @@ jobs:
               raise SystemExit(0)
           print(f"Found mt.exe: {mt_exe}")
 
-          # 读取 exe 现有内置清单，仅补齐缺失项，避免合并产生重复的 <dpiAwareness> 元素
           orig_file = build_root / "mtools_orig.manifest"
           ext = subprocess.run(
               [mt_exe, "-nologo", f"-inputresource:{exe};#1", f"-out:{orig_file}"],
@@ -393,7 +296,6 @@ jobs:
                   print(f"::error::mt.exe manifest embed failed (rc={result.returncode}): {result.stderr}")
                   sys.exit(1)
 
-          # 回读校验最终嵌入清单，确保同时包含 UTF-8 与 PerMonitorV2 且无重复 dpiAwareness
           verify_file = build_root / "mtools_win_verify.manifest"
           check = subprocess.run(
               [mt_exe, "-nologo", f"-inputresource:{exe};#1", f"-out:{verify_file}"],
@@ -411,214 +313,19 @@ jobs:
               sys.exit(1)
           print("UTF-8 + PerMonitorV2 DPI manifest embedded and verified successfully")
 
-      # ========== 解决 sherpa_onnx 与 onnxruntime-gpu 的 DLL 冲突 ==========
-      # sherpa_onnx 自带 onnxruntime.dll (v1.23.2)，会与 onnxruntime-gpu (v1.24.4) 冲突
-      # 删掉 sherpa_onnx 自带的 onnxruntime DLLs，强制使用 onnxruntime-gpu 的版本
-      # onnxruntime-gpu 已有完整的 CUDA provider 支持
+      # ========== 组装便携目录结构 (MTools.exe + portable + Data/ + Program/) ==========
 
-      - name: Remove sherpa_onnx bundled onnxruntime (Windows)
-        if: matrix.cuda_variant != 'none' && runner.os == 'Windows'
+      - name: Assemble Windows 64-bit portable layout
         shell: python
         run: |
-          from pathlib import Path
-
-          build_root = Path("build/windows")
-          for sp in build_root.rglob("site-packages"):
-              sherpa_lib = sp / "sherpa_onnx" / "lib"
-              if not sherpa_lib.is_dir():
-                  continue
-              removed = []
-              for name in ["onnxruntime.dll", "onnxruntime_providers_cuda.dll",
-                           "onnxruntime_providers_shared.dll", "onnxruntime_providers_tensorrt.dll"]:
-                  f = sherpa_lib / name
-                  if f.exists():
-                      f.unlink()
-                      removed.append(name)
-              if removed:
-                  print(f"Removed from {sherpa_lib}: {removed}")
-              remaining = [f.name for f in sherpa_lib.iterdir() if f.suffix == '.dll']
-              print(f"Remaining in sherpa_onnx/lib: {remaining}")
-
-      - name: Remove sherpa_onnx bundled onnxruntime (Linux)
-        if: matrix.cuda_variant != 'none' && runner.os == 'Linux'
-        shell: python
-        run: |
-          from pathlib import Path
-
-          build_root = Path("build/linux")
-          for sp in build_root.rglob("site-packages"):
-              sherpa_lib = sp / "sherpa_onnx" / "lib"
-              if not sherpa_lib.is_dir():
-                  continue
-              removed = []
-              for pattern in ["onnxruntime.so*", "onnxruntime_providers_cuda.so*",
-                              "onnxruntime_providers_shared.so*", "onnxruntime_providers_tensorrt.so*",
-                              "libonnxruntime.so*", "libonnxruntime_providers_cuda.so*",
-                              "libonnxruntime_providers_shared.so*"]:
-                  for f in sherpa_lib.glob(pattern):
-                      f.unlink()
-                      removed.append(f.name)
-              if removed:
-                  print(f"Removed from {sherpa_lib}: {removed}")
-              remaining = [f.name for f in sherpa_lib.iterdir() if f.suffix in ('.so', '.dll')]
-              print(f"Remaining in sherpa_onnx/lib: {remaining}")
-
-      # cuda_full 版本：复制 CUDA 运行时 DLL 到 onnxruntime/capi/ 确保打包后也能加载
-      - name: Copy CUDA DLLs to onnxruntime capi (Windows cuda_full)
-        if: matrix.cuda_variant == 'cuda_full' && runner.os == 'Windows'
-        shell: python
-        run: |
-          from pathlib import Path
-          import shutil
-
-          build_root = Path("build/windows")
-          sp_dirs = [sp for sp in build_root.rglob("site-packages") if (sp / "nvidia").is_dir()]
-          if not sp_dirs:
-              print("No site-packages with nvidia found, skip")
-              raise SystemExit(0)
-
-          sp = sp_dirs[0]
-          capi = sp / "onnxruntime" / "capi"
-          if not capi.is_dir():
-              print("onnxruntime/capi not found, skip")
-              raise SystemExit(0)
-
-          cuda_dlls = list((sp / "nvidia").rglob("*.dll"))
-          print(f"Found {len(cuda_dlls)} CUDA DLLs in nvidia/")
-
-          copied = 0
-          for dll in cuda_dlls:
-              dest = capi / dll.name
-              if not dest.exists():
-                  shutil.copy2(dll, dest)
-                  copied += 1
-          print(f"Copied {copied} DLLs to {capi.relative_to(build_root)}")
-
-          # 删除 nvidia/ 目录，DLL 已复制到 onnxruntime/capi/，不再需要
-          nvidia_dir = sp / "nvidia"
-          if nvidia_dir.is_dir():
-              shutil.rmtree(nvidia_dir)
-              print("Removed nvidia/ directory to avoid duplication")
-
-      # cudnn 依赖 zlibwapi.dll，NVIDIA Python 包不包含此文件，需要单独下载
-      - name: Download zlibwapi.dll (Windows cuda_full)
-        if: matrix.cuda_variant == 'cuda_full' && runner.os == 'Windows'
-        shell: bash
-        run: python scripts/fetch_zlibwapi.py build/windows
-
-      # cuda_full 版本（Linux）：复制 CUDA .so 到 onnxruntime/capi/ 并删除 nvidia/
-      - name: Copy CUDA libs and remove nvidia dir (Linux cuda_full)
-        if: matrix.cuda_variant == 'cuda_full' && runner.os == 'Linux'
-        shell: python
-        run: |
-          from pathlib import Path
-          import shutil
-
-          build_root = Path("build/linux")
-          sp_dirs = [sp for sp in build_root.rglob("site-packages") if (sp / "nvidia").is_dir()]
-          if not sp_dirs:
-              print("No site-packages with nvidia found, skip")
-              raise SystemExit(0)
-
-          sp = sp_dirs[0]
-          capi = sp / "onnxruntime" / "capi"
-          if not capi.is_dir():
-              print("onnxruntime/capi not found, skip")
-              raise SystemExit(0)
-
-          cuda_libs = list((sp / "nvidia").rglob("*.so*"))
-          print(f"Found {len(cuda_libs)} CUDA libs in nvidia/")
-
-          copied = 0
-          for lib in cuda_libs:
-              dest = capi / lib.name
-              if not dest.exists():
-                  shutil.copy2(lib, dest)
-                  copied += 1
-          print(f"Copied {copied} libs to {capi.relative_to(build_root)}")
-
-          nvidia_dir = sp / "nvidia"
-          if nvidia_dir.is_dir():
-              shutil.rmtree(nvidia_dir)
-              print("Removed nvidia/ directory to avoid duplication")
-
-      # ========== 验证 CUDA DLLs ==========
-
-      - name: Verify CUDA libraries in build output
-        if: matrix.cuda_variant != 'none'
-        shell: python
-        run: |
-          from pathlib import Path
-          import sys
-
-          platform = "${{ matrix.flet_platform }}"
-          build_root = Path(f"build/{platform}")
-          if not build_root.exists():
-              print(f"WARNING: build/{platform} not found")
-              sys.exit(0)
-
-          # 查找主 site-packages（包含 onnxruntime 的那个）
-          sp_dirs = list(build_root.rglob("site-packages"))
-          print(f"Found {len(sp_dirs)} site-packages dir(s)")
-
-          main_sp = None
-          for sp in sp_dirs:
-              if (sp / "onnxruntime").exists() or (sp / "nvidia").exists():
-                  main_sp = sp
-                  break
-
-          if main_sp is None:
-              print("WARNING: No site-packages with onnxruntime/nvidia found")
-              for sp in sp_dirs:
-                  print(f"  {sp}")
-              sys.exit(0)
-
-          print(f"\nMain site-packages: {main_sp}")
-
-          # onnxruntime capi
-          capi = main_sp / "onnxruntime" / "capi"
-          if capi.exists():
-              dlls = [f.name for f in capi.iterdir() if f.suffix in ('.dll', '.so', '.pyd', '.dylib')]
-              print(f"\nonnxruntime/capi/ ({len(dlls)} binaries):")
-              for d in sorted(dlls):
-                  print(f"  {d}")
-              if any('cuda' in d.lower() for d in dlls):
-                  print("  ✓ CUDA providers found")
-              else:
-                  print("  ✗ WARNING: No CUDA provider DLLs")
-
-          # sherpa_onnx lib
-          sherpa_lib = main_sp / "sherpa_onnx" / "lib"
-          if sherpa_lib.exists():
-              dlls = [f.name for f in sherpa_lib.iterdir() if f.suffix in ('.dll', '.so', '.pyd', '.dylib')]
-              print(f"\nsherpa_onnx/lib/ ({len(dlls)} binaries):")
-              for d in sorted(dlls):
-                  print(f"  {d}")
-
-          # nvidia packages (cuda_full 构建中已移动到 onnxruntime/capi/ 并删除)
-          nvidia_dir = main_sp / "nvidia"
-          variant = "${{ matrix.cuda_variant }}"
-          if nvidia_dir.exists():
-              print(f"\nnvidia/ subdirectories:")
-              for sub in sorted(nvidia_dir.iterdir()):
-                  if sub.is_dir():
-                      for dname in ("bin", "lib"):
-                          d = sub / dname
-                          if d.exists():
-                              files = [f.name for f in d.iterdir() if f.is_file()]
-                              if files:
-                                  print(f"  {sub.name}/{dname}/ ({len(files)} files): {files[:5]}{'...' if len(files) > 5 else ''}")
-              print("  ✓ nvidia CUDA libraries found")
-          elif variant == "cuda_full":
-              cuda_in_capi = any("cuda" in f.name.lower() or "cublas" in f.name.lower() or "cudnn" in f.name.lower()
-                                 for f in capi.iterdir()) if capi.exists() else False
-              if cuda_in_capi:
-                  print("\nnvidia/ removed (DLLs moved to onnxruntime/capi/) ✓")
-              else:
-                  print("\n✗ ERROR: nvidia/ not found and no CUDA DLLs in onnxruntime/capi/!")
-                  sys.exit(1)
-          else:
-              print("\nnvidia/ not found (expected for cuda variant)")
+          import subprocess, sys
+          subprocess.run([
+              sys.executable,
+              "scripts/assemble_portable_windows.py",
+              "--build-dir", "build/windows",
+              "--launcher", "build/launcher/MTools.exe",
+              "--out-dir", "build/portable_windows",
+          ], check=True)
 
       # ========== 打包产物 ==========
 
@@ -626,14 +333,7 @@ jobs:
         id: artifact
         shell: bash
         run: |
-          CUDA_SUFFIX=""
-          if [ "${{ matrix.cuda_variant }}" == "cuda" ]; then
-            CUDA_SUFFIX="_CUDA"
-          elif [ "${{ matrix.cuda_variant }}" == "cuda_full" ]; then
-            CUDA_SUFFIX="_CUDA_FULL"
-          fi
-          
-          ARTIFACT_NAME="MTools_${{ matrix.platform }}_${{ matrix.arch }}${CUDA_SUFFIX}"
+          ARTIFACT_NAME="MTools_${{ matrix.platform }}_${{ matrix.arch }}"
           echo "name=${ARTIFACT_NAME}" >> $GITHUB_OUTPUT
           echo "Artifact name: ${ARTIFACT_NAME}"
 
@@ -641,23 +341,17 @@ jobs:
         shell: bash
         run: |
           python scripts/build_incremental_patch.py stamp \
-            --build-dir "build/${{ matrix.flet_platform }}" \
+            --build-dir "build/portable_windows" \
             --artifact-name "${{ steps.artifact.outputs.name }}" \
             --version "${{ steps.version.outputs.version }}" \
             --out-dir .
 
-      - name: Package artifact (Windows)
-        if: runner.os == 'Windows'
+      - name: Package portable artifact (Windows)
         shell: bash
         run: |
-          cd build/windows
+          cd build/portable_windows
           OUT="../../${{ steps.artifact.outputs.name }}.zip"
-          # CUDA FULL 接近 2GiB，提高压缩率留余量
-          if [ "${{ matrix.cuda_variant }}" = "cuda_full" ]; then
-            7z a -mx=9 "$OUT" .
-          else
-            7z a "$OUT" .
-          fi
+          7z a "$OUT" .
           SIZE=$(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT")
           echo "Packaged $(basename "$OUT") ($(( SIZE / 1024 / 1024 )) MB)"
           if [ "$SIZE" -ge 2147483648 ]; then
@@ -665,30 +359,24 @@ jobs:
             exit 1
           fi
 
-      - name: Package artifact (macOS)
-        if: runner.os == 'macOS'
+      - name: Verify portable zip top-level layout
+        shell: python
         run: |
-          cd build/macos
-          tar -czf "../../${{ steps.artifact.outputs.name }}.tar.gz" .
-          echo "Packaged macOS artifact"
+          import zipfile
+          from pathlib import Path
 
-      - name: Package artifact (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          cd build/linux
-          OUT="../../${{ steps.artifact.outputs.name }}${{ matrix.artifact_ext }}"
-          if [ "${{ matrix.artifact_ext }}" = ".tar.xz" ]; then
-            # GitHub Release 单文件上限 2GiB；CUDA FULL 用 xz 高压缩
-            tar -cf - . | xz -T0 -9 > "$OUT"
-          else
-            tar -czf "$OUT" .
-          fi
-          SIZE=$(stat -c%s "$OUT")
-          echo "Packaged $(basename "$OUT") ($(( SIZE / 1024 / 1024 )) MB)"
-          if [ "$SIZE" -ge 2147483648 ]; then
-            echo "::error::Artifact exceeds GitHub Release 2GiB limit: $SIZE bytes"
-            exit 1
-          fi
+          zip_path = Path("${{ steps.artifact.outputs.name }}.zip")
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              top_entries = {name.split("/", 1)[0] for name in zf.namelist() if name}
+              names = set(zf.namelist())
+
+          expected_top = {"MTools.exe", "portable", "Data", "Program"}
+          if top_entries != expected_top:
+              raise SystemExit(f"Unexpected zip top-level entries: {sorted(top_entries)} != {sorted(expected_top)}")
+          for required in ("MTools.exe", "portable", "Program/MTools.exe", "Program/flutter_windows.dll"):
+              if required not in names:
+                  raise SystemExit(f"Missing required entry in portable zip: {required}")
+          print(f"Verified portable zip top-level layout: {sorted(top_entries)}")
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -706,10 +394,10 @@ jobs:
     runs-on: ubuntu-latest
     # 只在推送标签或手动触发且选择创建 Release 时运行
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
-    
+
     permissions:
       contents: write
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -720,13 +408,13 @@ jobs:
         run: |
           import os
           import re
-          
+
           with open('src/constants/app_config.py', 'r', encoding='utf-8') as f:
               content = f.read()
-          
+
           match = re.search(r'APP_VERSION.*?["\'](.+?)["\']', content)
           version = match.group(1) if match else '0.0.0'
-          
+
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'version={version}\n')
 

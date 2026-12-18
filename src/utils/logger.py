@@ -112,20 +112,29 @@ class Logger:
         
         # 文件处理器默认不创建，需要调用 enable_file_logging() 启用
     
+    @staticmethod
+    def get_log_dir() -> Path:
+        """获取文件日志目录（便携模式下定位到 Data/logs）。"""
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            return portable_dir / "logs"
+
+        if os.name == 'nt':
+            base = Path(os.environ.get("APPDATA", ""))
+            if not base.exists():
+                base = Path.home()
+            return base / "MTools" / "logs"
+        return Path.home() / ".local" / "share" / "MTools" / "logs"
+
     def enable_file_logging(self):
         """启用文件日志"""
         if self._file_logging_enabled:
             return
         
         # 使用固定的、跨平台的日志目录（打包后 cwd 不可控）
-        import os
-        if os.name == 'nt':
-            base = Path(os.environ.get("APPDATA", ""))
-            if not base.exists():
-                base = Path.home()
-            log_dir = base / "MTools" / "logs"
-        else:
-            log_dir = Path.home() / ".local" / "share" / "MTools" / "logs"
+        log_dir = self.get_log_dir()
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
         except Exception:
@@ -242,6 +251,11 @@ def critical(message: str, *args, **kwargs):
 def exception(message: str, *args, **kwargs):
     """异常日志（包含堆栈）"""
     logger.exception(message, *args, **kwargs)
+
+
+def get_log_dir() -> Path:
+    """获取文件日志目录"""
+    return logger.get_log_dir()
 
 
 # 兼容性函数：替代 print

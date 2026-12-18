@@ -1256,7 +1256,11 @@ class GlobalHotkeyService:
                     return
                 
                 # 生成输出文件名
-                if sys.platform == 'darwin':
+                from utils.portable import is_portable_mode
+
+                if is_portable_mode() and self.config_service:
+                    default_output = str(self.config_service.get_output_dir() / "录屏")
+                elif sys.platform == 'darwin':
                     default_output = str(Path.home() / "Movies" / "MTools" / "录屏")
                 else:
                     default_output = str(Path.home() / "Videos" / "MTools" / "录屏")

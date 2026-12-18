@@ -69,19 +69,50 @@ class ConfigService:
     
     @staticmethod
     def _derive_secret_key() -> str:
-        """基于机器特征派生加密密钥。
+        """基于机器特征或便携密钥文件派生加密密钥。
 
-        同一台机器、同一用户始终得到相同密钥，无需用户手动配置。
+        便携模式下使用 Data/.portable_key 持久化随机种子，确保 U 盘跨电脑使用时
+        加密配置和凭据库仍能正常解密；非便携模式下保持基于机器特征的派生。
         """
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            key_file = portable_dir / ".portable_key"
+            seed = ""
+            if key_file.is_file():
+                try:
+                    seed = key_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    seed = ""
+            if not seed:
+                seed = os.urandom(32).hex()
+                try:
+                    portable_dir.mkdir(parents=True, exist_ok=True)
+                    tmp_key = key_file.with_name(
+                        f"{key_file.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+                    )
+                    tmp_key.write_text(seed, encoding="utf-8")
+                    os.replace(tmp_key, key_file)
+                except OSError:
+                    seed = "MTools-portable-fallback-seed"
+            return hashlib.sha256(f"MTools:portable:{seed}".encode("utf-8")).hexdigest()
+
         raw = f"MTools:{getpass.getuser()}@{platform.node()}"
         return hashlib.sha256(raw.encode()).hexdigest()
 
     def _get_default_data_dir(self) -> Path:
-        """获取默认数据目录（遵循平台规范）。
+        """获取默认数据目录（便携模式优先返回根目录 Data/，否则遵循平台规范）。
         
         Returns:
             默认数据目录路径
         """
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            return portable_dir
+
         system: str = platform.system()
         app_name: str = "MTools"
         
@@ -97,7 +128,13 @@ class ConfigService:
     
     @staticmethod
     def _get_config_dir() -> Path:
-        """获取配置文件所在目录（遵循平台规范）。"""
+        """获取配置文件所在目录（便携模式优先返回根目录 Data/，否则遵循平台规范）。"""
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            return portable_dir
+
         system: str = platform.system()
         app_name: str = "MTools"
         
@@ -213,16 +250,46 @@ class ConfigService:
 
         # 3) 全新安装
         if config is None:
-            return self._get_default_config()
+            config = self._get_default_config()
+        else:
+            # 用默认值补全缺失的 key（老配置可能缺少新版本新增的字段）
+            defaults = self._get_default_config()
+            for key, value in defaults.items():
+                config.setdefault(key, value)
 
-        # 用默认值补全缺失的 key（老配置可能缺少新版本新增的字段）
-        defaults = self._get_default_config()
-        for key, value in defaults.items():
-            config.setdefault(key, value)
+            # 校验关键字段，防止无效值导致 UI 白屏
+            config = self._sanitize_config(config, defaults)
 
-        # 校验关键字段，防止无效值导致 UI 白屏
-        config = self._sanitize_config(config, defaults)
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            config["data_dir"] = str(portable_dir)
+            config["use_custom_dir"] = False
+            for path_key in ("custom_font_file", "background_image", "screen_record_output_dir"):
+                if path_key in config and config[path_key] is not None:
+                    config[path_key] = self._relocate_portable_subpath(config[path_key], portable_dir)
+
         return config
+
+    @staticmethod
+    def _relocate_portable_subpath(raw_val: Any, portable_dir: Path) -> Any:
+        """当便携目录跨盘符/重命名移动时，自动修正指向 Data/ 内部资源的绝对路径。"""
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            return raw_val
+        if Path(raw_val).exists():
+            return raw_val
+        parts = [p for p in re.split(r"[/\\]+", raw_val.strip()) if p]
+        data_indices = [idx for idx, part in enumerate(parts) if part.lower() == "data"]
+        if not data_indices:
+            return raw_val
+        sub_parts = parts[data_indices[-1] + 1:]
+        if not sub_parts:
+            return str(portable_dir)
+        candidate = portable_dir.joinpath(*sub_parts)
+        if candidate.exists():
+            return str(candidate)
+        return raw_val
 
     def _try_load_legacy(self, *paths: Path) -> Dict[str, Any] | None:
         """尝试从明文 JSON 文件恢复配置，成功后重新加密保存。"""
@@ -390,6 +457,13 @@ class ConfigService:
         Returns:
             数据目录路径
         """
+        from utils.portable import get_portable_data_dir
+
+        portable_dir = get_portable_data_dir()
+        if portable_dir is not None:
+            portable_dir.mkdir(parents=True, exist_ok=True)
+            return portable_dir
+
         data_dir_str: str = self.config.get("data_dir", str(self._get_default_data_dir()))
         data_dir: Path = Path(data_dir_str)
         data_dir.mkdir(parents=True, exist_ok=True)

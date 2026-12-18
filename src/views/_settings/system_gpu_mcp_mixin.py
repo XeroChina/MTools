@@ -8,6 +8,7 @@ import os
 import sys
 import platform
 from utils import logger
+from utils.file_utils import is_packaged_app
 import flet as ft
 from components.workspace_ui import workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
 from constants import (
@@ -150,7 +151,7 @@ class SettingsSystemGpuMcpMixin:
                 ft.TextButton("重置窗口位置和大小", icon=ft.Icons.RESTORE,
                               on_click=self._on_reset_window_position),
                 ft.TextButton("创建桌面快捷方式", icon=ft.Icons.SHORTCUT,
-                              visible=platform.system() == "Windows" and sys.argv[0].endswith(".exe"),
+                              visible=platform.system() == "Windows" and is_packaged_app(),
                               on_click=self._on_create_desktop_shortcut),
             ], wrap=True),
         ], spacing=8))
@@ -424,11 +425,7 @@ class SettingsSystemGpuMcpMixin:
             # 立即启用或禁用文件日志
             if enabled:
                 logger.enable_file_logging()
-                import os
-                if os.name == 'nt':
-                    log_path = os.path.join(os.environ.get("APPDATA", ""), "MTools", "logs")
-                else:
-                    log_path = os.path.join(str(Path.home()), ".local", "share", "MTools", "logs")
+                log_path = str(logger.get_log_dir())
                 self._show_snackbar(f"日志保存已启用，日志文件: {log_path}", ft.Colors.GREEN)
             else:
                 logger.disable_file_logging()

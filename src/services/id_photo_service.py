@@ -110,8 +110,14 @@ class IDPhotoService:
         if self.config_service:
             data_dir = self.config_service.get_data_dir()
         else:
-            from utils.file_utils import get_app_root
-            data_dir = get_app_root() / "storage" / "data"
+            from utils.portable import get_portable_data_dir
+
+            pdir = get_portable_data_dir()
+            if pdir is not None:
+                data_dir = pdir
+            else:
+                from utils.file_utils import get_app_root
+                data_dir = get_app_root() / "storage" / "data"
         
         if model_type == "background":
             key = model_key or self.current_bg_model_key or DEFAULT_MODEL_KEY

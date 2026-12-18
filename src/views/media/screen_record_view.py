@@ -918,15 +918,21 @@ class ScreenRecordView(ft.Container):
         )
         
         # ===== 输出设置 =====
-        # 默认保存到 用户目录/Videos/MTools/录屏
-        default_output = Path.home() / "Videos" / "MTools" / "录屏"
-        try:
+        # 便携模式默认保存到 Data/output/录屏，否则保存到 用户目录/Videos/MTools/录屏
+        from utils.portable import is_portable_mode
+
+        if is_portable_mode() and self.config_service:
+            default_output = self.config_service.get_output_dir() / "录屏"
             default_output.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            # 如果无法创建，使用用户视频目录
-            default_output = Path.home() / "Videos"
-            if not default_output.exists():
-                default_output = Path.home()
+        else:
+            default_output = Path.home() / "Videos" / "MTools" / "录屏"
+            try:
+                default_output.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                # 如果无法创建，使用用户视频目录
+                default_output = Path.home() / "Videos"
+                if not default_output.exists():
+                    default_output = Path.home()
         
         self.output_path_field = workspace_text_field(
             label="保存位置",
