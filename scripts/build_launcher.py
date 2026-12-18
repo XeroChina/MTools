@@ -77,15 +77,30 @@ def _get_msvc_env() -> dict[str, str] | None:
     if not vcvars64.is_file():
         return None
 
-    cmd = f'call "{vcvars64}" >nul && set'
-    cp = subprocess.run(
-        ["cmd.exe", "/d", "/c", cmd],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
+    import tempfile
+
+    fd, bat_str = tempfile.mkstemp(prefix="mtools_vcvars_", suffix=".bat")
+    bat_path = Path(bat_str)
+    try:
+        os.close(fd)
+        bat_path.write_text(
+            f'@echo off\r\ncall "{vcvars64}" >nul 2>&1 || exit /b 1\r\nset\r\n',
+            encoding="utf-8",
+        )
+        cp = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(bat_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if cp.returncode != 0:
+            raise RuntimeError(
+                f"vcvars64.bat failed (rc={cp.returncode}): {cp.stderr.strip() or cp.stdout.strip()}"
+            )
+    finally:
+        bat_path.unlink(missing_ok=True)
     env: dict[str, str] = {}
     for line in cp.stdout.splitlines():
         if "=" not in line:
