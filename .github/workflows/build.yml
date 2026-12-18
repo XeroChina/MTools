@@ -113,7 +113,7 @@ jobs:
         shell: python
         run: |
           import subprocess, sys
-          subprocess.run([sys.executable, "scripts/build_launcher.py", "--out", "build/launcher/MTools.exe"], check=True)
+          subprocess.run([sys.executable, "scripts/build_launcher.py", "--out", "dist/launcher/MTools.exe"], check=True)
 
       # ========== Flet Build ==========
 
@@ -323,7 +323,7 @@ jobs:
               sys.executable,
               "scripts/assemble_portable_windows.py",
               "--build-dir", "build/windows",
-              "--launcher", "build/launcher/MTools.exe",
+              "--launcher", "dist/launcher/MTools.exe",
               "--out-dir", "build/portable_windows",
           ], check=True)
 
