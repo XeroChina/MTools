@@ -1366,7 +1366,7 @@ def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
     kwargs.setdefault("trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=18))
     kwargs.setdefault("selected_trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=18))
     kwargs.setdefault("menu_style", ft.MenuStyle(
-        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        bgcolor=ft.Colors.SURFACE_BRIGHT,
         shape=ft.RoundedRectangleBorder(radius=8),
         side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
         elevation=6,

@@ -84,9 +84,9 @@ def build_app_theme(
         overlay_color=ft.Colors.with_opacity(0.10, ft.Colors.ON_PRIMARY),
         visual_density=ft.VisualDensity.COMFORTABLE,
     )
-    menu_bg = background_color(palette["surface_container_high"], input_op)
-    menu_elev = 0 if input_op < 0.85 else 6
-    menu_shadow = ft.Colors.TRANSPARENT if input_op < 0.85 else None
+    menu_bg = palette["surface_container_high"] if dark else palette["surface_bright"]
+    menu_elev = 6
+    menu_shadow = ft.Colors.with_opacity(0.40 if dark else 0.18, "#000000")
     menu_surface = ft.MenuStyle(
         bgcolor=menu_bg,
         shadow_color=menu_shadow,
@@ -97,9 +97,9 @@ def build_app_theme(
         visual_density=ft.VisualDensity.COMPACT,
     )
 
-    popup_bg = background_color(palette["surface_container_high"], panel_op)
-    popup_elev = 0 if panel_op < 0.85 else 6
-    popup_shadow = ft.Colors.TRANSPARENT if panel_op < 0.85 else None
+    popup_bg = menu_bg
+    popup_elev = 6
+    popup_shadow = menu_shadow
 
     btn_default_bg = background_color(palette["surface_container_high"], input_op)
     btn_hover_bg = background_color(palette["surface_bright"], min(1.0, input_op + 0.14))
@@ -125,9 +125,8 @@ def build_app_theme(
         visual_density=ft.VisualDensity.COMFORTABLE,
     )
 
-    # 桌面级模态弹窗：保持可读性底线同时跟随自定义面板透明度，配 12px 圆角与 1px 清晰描边
-    dialog_op = 1.0 if panel_op >= 0.99 else max(0.84, 0.84 + 0.16 * panel_op)
-    dialog_bg = background_color(dialog_base, dialog_op)
+    # 桌面级模态弹窗：保持不透明背景以防底层内容透出重叠，配 12px 圆角与 1px 清晰描边
+    dialog_bg = dialog_base
 
     return ft.Theme(
         color_scheme_seed=accent,

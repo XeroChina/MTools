@@ -119,14 +119,14 @@ def test_active_tools_popover_and_controls_obey_custom_opacity(tmp_path: Path) -
     assert isinstance(hdr.controls[0], SurfaceContainer)
     assert hdr.controls[0]._surface_role == "input"
 
-    # workspace_dropdown 弹出菜单跟随透明度并消除低透明度黑底阴影
+    # workspace_dropdown 弹出菜单始终保持不透明与清晰阴影，防止与底层文字重叠
     dd = workspace_dropdown(label="模式", value="a", options=[ft.dropdown.Option("a", "选项A")])
     dd.apply_background_opacity(0.25)
     assert dd.menu_style is not None
-    assert dd.menu_style.elevation == 0
-    assert dd.menu_style.shadow_color == ft.Colors.TRANSPARENT
+    assert dd.menu_style.elevation == 6
+    assert "," not in str(dd.menu_style.bgcolor)
 
-    # build_app_theme 注入按钮、下拉菜单与弹窗主题
+    # build_app_theme 注入按钮、不透明下拉菜单、右键弹出菜单与模态弹窗主题
     theme = build_app_theme(
         ft.Colors.BLUE,
         None,
@@ -136,8 +136,11 @@ def test_active_tools_popover_and_controls_obey_custom_opacity(tmp_path: Path) -
     assert theme.button_theme is not None
     assert theme.outlined_button_theme is not None
     assert theme.dropdown_theme is not None and theme.dropdown_theme.menu_style is not None
+    assert "," not in str(theme.dropdown_theme.menu_style.bgcolor)
     assert theme.popup_menu_theme is not None
+    assert "," not in str(theme.popup_menu_theme.color)
     assert theme.dialog_theme is not None
+    assert "," not in str(theme.dialog_theme.bgcolor)
 
 
 def test_file_picker_file_subscriptable_shim_and_output_dir_bar(tmp_path: Path) -> None:
