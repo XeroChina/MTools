@@ -313,6 +313,14 @@ jobs:
               sys.exit(1)
           print("UTF-8 + PerMonitorV2 DPI manifest embedded and verified successfully")
 
+      # ========== 裁剪非运行时文件以缩小便携包体积 ==========
+
+      - name: Prune non-runtime files from Windows bundle
+        shell: python
+        run: |
+          import subprocess, sys
+          subprocess.run([sys.executable, "scripts/prune_windows_bundle.py", "--build-dir", "build/windows"], check=True)
+
       # ========== 组装便携目录结构 (MTools.exe + portable + Data/ + Program/) ==========
 
       - name: Assemble Windows 64-bit portable layout
@@ -351,7 +359,7 @@ jobs:
         run: |
           cd build/portable_windows
           OUT="../../${{ steps.artifact.outputs.name }}.zip"
-          7z a "$OUT" .
+          7z a -tzip -mx=9 -mm=Deflate -mfb=128 "$OUT" .
           SIZE=$(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT")
           echo "Packaged $(basename "$OUT") ($(( SIZE / 1024 / 1024 )) MB)"
           if [ "$SIZE" -ge 2147483648 ]; then
@@ -464,9 +472,5 @@ jobs:
           body_path: ${{ steps.version.outputs.notes_path }}
           files: |
             artifacts/**/*.zip
-            artifacts/**/*.tar.gz
-            artifacts/**/*.tar.xz
-            artifacts/**/*.mpatch
-            artifacts/MTools_update_manifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
