@@ -102,6 +102,7 @@ def test_portable_config_and_credentials_survive_host_change_and_drive_move(tmp_
     cfg = ConfigService()
     assert cfg.config_file == data_old.resolve() / "config.dat"
     assert (data_old / ".portable_key").is_file()
+    assert not (data_old / ".vault_key").exists()
     cfg.set_config_value("theme_mode", "dark")
     cfg.set_config_value("custom_font_file", str(font_file))
 
@@ -126,6 +127,8 @@ def test_portable_config_and_credentials_survive_host_change_and_drive_move(tmp_
     cfg2 = ConfigService()
     assert cfg2.get_config_value("theme_mode") == "dark"
     assert cfg2.get_data_dir() == data_new.resolve()
+    assert (data_new / ".portable_key").is_file()
+    assert not (data_new / ".vault_key").exists()
     assert cfg2.get_config_value("data_dir") == str(data_new.resolve())
     assert cfg2.get_config_value("use_custom_dir") is False
     assert Path(cfg2.get_config_value("custom_font_file")).resolve() == (data_new / "myfont.ttf").resolve()
@@ -226,13 +229,101 @@ def test_assemble_portable_windows_layout(tmp_path: Path):
     out_dir = tmp_path / "build" / "portable_windows"
     assemble_portable_windows(build_dir=build_dir, launcher_exe=launcher_exe, out_dir=out_dir)
 
-    assert {p.name for p in out_dir.iterdir()} == {"MTools.exe", "portable", "Data", "Program"}
+    assert {p.name for p in out_dir.iterdir()} == {
+        "MTools.exe",
+        "portable",
+        "compress_portable.bat",
+        "Data",
+        "Program",
+    }
     assert (out_dir / "MTools.exe").read_bytes() == launcher_exe.read_bytes()
     assert (out_dir / "portable").is_file()
+    assert (out_dir / "compress_portable.bat").is_file()
+    assert (out_dir / "compress_portable.bat").read_bytes() == (
+        PROJECT_ROOT / "scripts" / "compress_portable.bat"
+    ).read_bytes()
     assert (out_dir / "Data").is_dir()
     assert (out_dir / "Program" / "MTools.exe").read_bytes() == b"MZ-inner"
     assert (out_dir / "Program" / "flutter_windows.dll").is_file()
     assert (out_dir / "Program" / "data" / "flutter_assets" / "app" / "main.pyc").is_file()
+
+
+def test_portable_config_uses_portable_key_without_dpapi_vault_key(tmp_path: Path, monkeypatch):
+    """便携模式必须走 Data/.portable_key，不生成绑定本机账户的 DPAPI .vault_key，且跨机可解密。"""
+    import hashlib
+
+    from services.config_service import ConfigService
+
+    root = tmp_path / "PortableKeyHost"
+    data_dir = root / "Data"
+    data_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("MTOOLS_PORTABLE", "1")
+    monkeypatch.setenv("MTOOLS_PORTABLE_ROOT", str(root))
+    monkeypatch.delenv("MTOOLS_DATA_DIR", raising=False)
+    monkeypatch.setattr("services.config_service.getpass.getuser", lambda: "UserA")
+    monkeypatch.setattr("services.config_service.platform.node", lambda: "MachineA")
+
+    # 便携模式不得触碰 OS 钥匙串或 Windows DPAPI
+    def _fail_dpapi(*_args, **_kwargs):
+        raise AssertionError("portable mode must not call DPAPI")
+
+    monkeypatch.setattr(ConfigService, "_dpapi_protect", staticmethod(_fail_dpapi))
+    monkeypatch.setattr(ConfigService, "_dpapi_unprotect", staticmethod(_fail_dpapi))
+    monkeypatch.setattr(ConfigService, "_keychain_get", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(ConfigService, "_keychain_set", staticmethod(lambda *a, **k: False))
+
+    cfg = ConfigService()
+    portable_key = data_dir.resolve() / ".portable_key"
+    assert portable_key.is_file()
+    assert not (data_dir / ".vault_key").exists()
+    seed = portable_key.read_text(encoding="utf-8").strip()
+    assert len(seed) == 64
+    expected_key = hashlib.sha256(f"MTools:portable:{seed}".encode("utf-8")).hexdigest()
+    assert cfg._secret_key == expected_key
+    cfg.set_config_value("theme_mode", "dark")
+    cfg.set_config_value("proxy_url", "http://127.0.0.1:7890")
+
+    # 更换主机名与用户名后重新加载仍可解密 config.dat 与凭据
+    monkeypatch.setattr("services.config_service.getpass.getuser", lambda: "AnotherUser")
+    monkeypatch.setattr("services.config_service.platform.node", lambda: "AnotherMachine")
+    cfg2 = ConfigService()
+    assert cfg2._secret_key == expected_key
+    assert not (data_dir / ".vault_key").exists()
+    assert cfg2.get_config_value("theme_mode") == "dark"
+    assert cfg2.get_config_value("proxy_url") == "http://127.0.0.1:7890"
+
+
+def test_update_service_allows_fork_github_urls():
+    from constants import GITHUB_OWNER, GITHUB_REPO
+    from services.update_service import is_allowed_github_url
+
+    assert is_allowed_github_url(
+        f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.37/MTools_Windows_amd64.zip"
+    )
+    assert is_allowed_github_url(
+        f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest"
+    )
+    assert is_allowed_github_url("https://github.com/XeroChina/MTools/releases")
+    assert is_allowed_github_url("https://api.github.com/repos/XeroChina/MTools/releases/latest")
+    # 其他仓库或非 HTTPS 地址必须被拒绝
+    assert not is_allowed_github_url("https://github.com/HG-ha/MTools/releases")
+    assert not is_allowed_github_url("https://api.github.com/repos/HG-ha/MTools/releases/latest")
+    assert not is_allowed_github_url("http://github.com/XeroChina/MTools/releases")
+
+
+def test_portable_ftp_default_share_dir(tmp_path: Path, monkeypatch):
+    from services.ftp_tftp_service import default_ftp_share_dir
+
+    root = tmp_path / "FtpPortable"
+    monkeypatch.setenv("MTOOLS_PORTABLE", "1")
+    monkeypatch.setenv("MTOOLS_PORTABLE_ROOT", str(root))
+    monkeypatch.delenv("MTOOLS_DATA_DIR", raising=False)
+
+    assert default_ftp_share_dir() == (root / "Data").resolve() / "MTools_Share"
+
+    monkeypatch.setenv("MTOOLS_PORTABLE", "0")
+    assert default_ftp_share_dir() == Path.home() / "MTools_Share"
 
 
 def test_patch_flet_build_template_storage(tmp_path: Path):

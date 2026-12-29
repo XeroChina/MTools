@@ -6,12 +6,20 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 # Top-level pywin32 directories/files that are IDE/demo/help utilities unused at runtime.
 _PYWIN32_PRUNE_DIRS = ("pythonwin", "isapi", "adodbapi")
+# OpenCV Haar cascade data (~7-10 MB) is unused at runtime (src/ has no haarcascade/CascadeClassifier/cv2.data refs).
+_OPENCV_DATA_PACKAGES = ("cv2",)
+# CUDA/TensorRT-only ORT provider DLLs that may be bundled in sherpa_onnx wheels; remove in DirectML (none) builds.
+_SHERPA_CUDA_ONLY_DLLS = (
+    "onnxruntime_providers_cuda.dll",
+    "onnxruntime_providers_tensorrt.dll",
+)
 _PRUNE_NESTED_DIRS = {
     "selftest",
     "demos",
@@ -78,7 +86,26 @@ def _remove_path(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
-def prune_site_packages(sp_dir: Path) -> tuple[int, int]:
+def _detect_cuda_variant() -> str:
+    """Detect build CUDA variant: env override first, then repo app_config.py, default 'none'."""
+    for env_name in ("BUILD_CUDA_VARIANT", "CUDA_VARIANT"):
+        val = os.environ.get(env_name, "").strip().lower()
+        if val in ("none", "cuda", "cuda_full"):
+            return val
+    app_config = Path(__file__).resolve().parent.parent / "src" / "constants" / "app_config.py"
+    try:
+        text = app_config.read_text(encoding="utf-8")
+        m = re.search(r'BUILD_CUDA_VARIANT\s*:\s*Final\[str\]\s*=\s*"([^"]+)"', text)
+        if m:
+            val = m.group(1).strip().lower()
+            if val in ("none", "cuda", "cuda_full"):
+                return val
+    except OSError:
+        pass
+    return "none"
+
+
+def prune_site_packages(sp_dir: Path, cuda_variant: str = "none") -> tuple[int, int]:
     removed_files = 0
     freed_bytes = 0
 
@@ -88,6 +115,28 @@ def prune_site_packages(sp_dir: Path) -> tuple[int, int]:
             c, b = _remove_path(candidate)
             removed_files += c
             freed_bytes += b
+
+    # OpenCV bundled Haar cascade XML data (unused by MTools runtime).
+    for pkg in _OPENCV_DATA_PACKAGES:
+        candidate = sp_dir / pkg / "data"
+        if candidate.is_dir():
+            c, b = _remove_path(candidate)
+            removed_files += c
+            freed_bytes += b
+
+    # Defensive: standard DirectML builds do not need CUDA/TensorRT ORT provider DLLs.
+    if cuda_variant == "none":
+        seen: set[Path] = set()
+        for dll_name in _SHERPA_CUDA_ONLY_DLLS:
+            for dll in sp_dir.rglob(dll_name):
+                if not dll.is_file() or dll in seen:
+                    continue
+                if not any(part.lower() == "sherpa_onnx" for part in dll.parts):
+                    continue
+                seen.add(dll)
+                c, b = _remove_path(dll)
+                removed_files += c
+                freed_bytes += b
 
     for dirpath, dirnames, filenames in os.walk(sp_dir, topdown=True):
         cur = Path(dirpath)
@@ -124,11 +173,12 @@ def prune_site_packages(sp_dir: Path) -> tuple[int, int]:
     return removed_files, freed_bytes
 
 
-def prune_windows_bundle(build_dir: Path) -> dict[str, int]:
+def prune_windows_bundle(build_dir: Path, cuda_variant: str | None = None) -> dict[str, int]:
     build_dir = build_dir.resolve()
     if not build_dir.is_dir():
         raise FileNotFoundError(f"Windows build directory does not exist: {build_dir}")
 
+    variant = (cuda_variant or _detect_cuda_variant()).strip().lower()
     before = _dir_size(build_dir)
     sp_dirs = sorted(p for p in build_dir.rglob("site-packages") if p.is_dir())
     if not sp_dirs:
@@ -138,7 +188,7 @@ def prune_windows_bundle(build_dir: Path) -> dict[str, int]:
     total_files = 0
     total_saved = 0
     for sp in sp_dirs:
-        files, saved = prune_site_packages(sp)
+        files, saved = prune_site_packages(sp, cuda_variant=variant)
         total_files += files
         total_saved += saved
         print(f"[prune] {sp.relative_to(build_dir)}: removed {files} files ({saved / (1024 * 1024):.2f} MB)")
@@ -154,8 +204,14 @@ def prune_windows_bundle(build_dir: Path) -> dict[str, int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prune non-runtime files from Windows build bundle")
     parser.add_argument("--build-dir", type=Path, required=True, help="Flet Windows build dir (build/windows)")
+    parser.add_argument(
+        "--cuda-variant",
+        choices=("none", "cuda", "cuda_full"),
+        default=None,
+        help="Build CUDA variant (default: auto-detect from BUILD_CUDA_VARIANT/app_config.py)",
+    )
     args = parser.parse_args(argv)
-    prune_windows_bundle(args.build_dir)
+    prune_windows_bundle(args.build_dir, cuda_variant=args.cuda_variant)
     return 0
 
 

@@ -144,6 +144,7 @@ _NATIVE_BUILD_INPUTS = (
     "scripts/build_launcher.py",
     "scripts/assemble_portable_windows.py",
     "scripts/prune_windows_bundle.py",
+    "scripts/compress_portable.bat",
 )
 
 # 仅影响 macOS .app 外层资源（Assets.car / AppIcon.icns 多外观图标）的构建输入

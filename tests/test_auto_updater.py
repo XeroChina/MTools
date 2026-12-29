@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from constants import GITHUB_OWNER, GITHUB_REPO
 from services.auto_updater import AutoUpdater
 from utils.platform_utils import build_clean_relaunch_env, request_admin_restart
 
@@ -426,8 +427,8 @@ def test_update_dialog_adaptive_sizing_metadata_pills_and_settings_about_card():
         current_version="0.2.20",
         latest_version="0.2.21",
         release_notes=long_notes,
-        download_url="https://gh-proxy.org/https://github.com/HG-ha/MTools/releases/download/v0.2.21/MTools_Windows_amd64.zip",
-        raw_download_url="https://github.com/HG-ha/MTools/releases/download/v0.2.21/MTools_Windows_amd64.zip",
+        download_url=f"https://gh-proxy.org/https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.21/MTools_Windows_amd64.zip",
+        raw_download_url=f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.21/MTools_Windows_amd64.zip",
         asset_name="MTools_Windows_amd64.zip",
         asset_size=195454566,
         published_at="2026-12-12",
@@ -546,7 +547,7 @@ async def test_download_update_cancellation_and_fallback_url_switch(tmp_path: Pa
         dl_path = await updater.download_update(
             "https://bad-proxy.example/MTools_Windows_amd64.zip",
             expected_size=len(payload),
-            fallback_urls=["https://github.com/HG-ha/MTools/releases/download/v0.2.21/MTools_Windows_amd64.zip"],
+            fallback_urls=[f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.21/MTools_Windows_amd64.zip"],
         )
         assert dl_path.exists()
         assert dl_path.read_bytes() == payload
@@ -565,7 +566,7 @@ async def test_download_update_cancellation_and_fallback_url_switch(tmp_path: Pa
     ):
         with pytest.raises(UpdateCancelledError):
             await updater.download_update(
-                "https://github.com/HG-ha/MTools/releases/download/v0.2.21/MTools_Windows_amd64.zip",
+                f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.21/MTools_Windows_amd64.zip",
                 _cancel_on_first_chunk,
                 cancel_event=cancel_ev,
                 expected_size=len(payload),
@@ -592,7 +593,7 @@ def _make_mini_project(root: Path, *, version: str = "0.2.21", extra_dep: str = 
     )
     (proj / ".github" / "workflows" / "build.yml").write_text(
         f"steps:\n  - run: pip install flet-cli=={flet_cli_ver}\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (proj / "flet_build.py").write_text("# flet build wrapper v1\n", encoding="utf-8")
     (proj / "src" / "assets" / "icon.png").write_bytes(b"\x89PNG-icon-v1")
@@ -690,24 +691,24 @@ def test_mpatch_generation_legacy_non_collision_and_manifest_selection(tmp_path:
     release_json = {
         "tag_name": "v0.2.22",
         "body": "### 新增增量热更新",
-        "html_url": "https://github.com/HG-ha/MTools/releases/tag/v0.2.22",
+        "html_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/tag/v0.2.22",
         "published_at": "2026-12-12T14:00:00Z",
         "assets": [
             # 故意把 .mpatch 放在列表最前面，检验完整包匹配不会被干扰
             {
                 "name": patch_file.name,
                 "size": patch_file.stat().st_size,
-                "browser_download_url": f"https://github.com/HG-ha/MTools/releases/download/v0.2.22/{patch_file.name}",
+                "browser_download_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.22/{patch_file.name}",
             },
             {
                 "name": UPDATE_MANIFEST_FILENAME,
                 "size": manifest_path.stat().st_size,
-                "browser_download_url": f"https://github.com/HG-ha/MTools/releases/download/v0.2.22/{UPDATE_MANIFEST_FILENAME}",
+                "browser_download_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.22/{UPDATE_MANIFEST_FILENAME}",
             },
             {
                 "name": full_zip.name,
                 "size": full_zip.stat().st_size,
-                "browser_download_url": f"https://github.com/HG-ha/MTools/releases/download/v0.2.22/{full_zip.name}",
+                "browser_download_url": f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.22/{full_zip.name}",
             },
         ],
     }
@@ -1066,7 +1067,7 @@ async def test_overseas_direct_github_url_stays_first_candidate(tmp_path: Path):
 
     updater = AutoUpdater()
     tried: list[str] = []
-    raw = "https://github.com/HG-ha/MTools/releases/download/v0.2.21/MTools_Windows_amd64.zip"
+    raw = f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.21/MTools_Windows_amd64.zip"
 
     class _Resp:
         status_code = 200
@@ -1427,7 +1428,7 @@ async def test_auto_updater_survives_process_temp_dir_shutdown_wipe_and_replaces
         updater = AutoUpdater()
         with patch("services.auto_updater.httpx.AsyncClient", FakeAsyncClient):
             dl_path = await updater.download_update(
-                "https://github.com/HG-ha/MTools/releases/download/v0.2.30/MTools_Darwin_arm64.tar.gz",
+                f"https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/v0.2.30/MTools_Darwin_arm64.tar.gz",
                 expected_size=len(archive_bytes),
             )
 

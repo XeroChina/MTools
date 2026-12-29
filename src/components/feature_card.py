@@ -102,15 +102,21 @@ class FeatureCard(SurfaceContainer):
         self.title_text = ft.Text(
             self.card_title, size=15, weight=ft.FontWeight.W_600,
             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-            expand=self.is_pinned,
+            expand=bool(self.is_pinned and not self.tool_id),
         )
+        # 仅在没有右上角快捷置顶按钮（无 tool_id）时保留标题内静态图钉，避免收藏后出现两个图钉
         self.pin_icon: Optional[ft.Icon] = (
             ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
-            if self.is_pinned else None
+            if (self.is_pinned and not self.tool_id) else None
         )
         self._header_control: ft.Control = (
             ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
-            if self.is_pinned else self.title_text
+            if (self.is_pinned and self.pin_icon is not None)
+            else (
+                ft.Container(content=self.title_text, padding=ft.Padding.only(right=18))
+                if self.tool_id
+                else self.title_text
+            )
         )
         self._desc_text = ft.Text(
             self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
@@ -128,6 +134,7 @@ class FeatureCard(SurfaceContainer):
             padding=ft.Padding.symmetric(horizontal=6, vertical=2),
             border_radius=10,
             bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.GREEN),
+            margin=ft.Margin.only(right=24) if self.tool_id else None,
             visible=False,
         )
         self._chevron_icon = ft.Icon(
@@ -148,6 +155,7 @@ class FeatureCard(SurfaceContainer):
                 alignment=ft.Alignment.CENTER,
                 tooltip="取消置顶" if self.is_pinned else "置顶到首页",
                 opacity=1.0 if self.is_pinned else 0.0,
+                ignore_interactions=not self.is_pinned,
                 animate_opacity=140,
                 right=6,
                 top=6,
@@ -272,6 +280,7 @@ class FeatureCard(SurfaceContainer):
             if self._hover_pin_btn is not None:
                 self._hover_pin_btn.right = 28
                 self._hover_pin_btn.top = 12
+            self._run_badge.margin = ft.Margin.only(right=28) if self._hover_pin_btn is not None else None
             self.border_radius = 9
             self._icon_box.width = 30
             self._icon_box.height = 30
@@ -298,6 +307,7 @@ class FeatureCard(SurfaceContainer):
             self._row_content.spacing = 10
             self._row_content.vertical_alignment = ft.CrossAxisAlignment.CENTER
             self._chevron_icon.visible = True
+            self._padded_body.padding = ft.Padding.only(left=12, right=12 if self._hover_pin_btn is None else 36, top=6, bottom=6)
         else:
             self.height = 96
             self.padding = 0
@@ -305,19 +315,25 @@ class FeatureCard(SurfaceContainer):
             if self._hover_pin_btn is not None:
                 self._hover_pin_btn.right = 6
                 self._hover_pin_btn.top = 6
+            self._run_badge.margin = ft.Margin.only(right=24) if self._hover_pin_btn is not None else None
             self.border_radius = 12
             self._icon_box.width = 42
             self._icon_box.height = 42
             self._icon_box.border_radius = 11
             self._icon_inner.size = 22
             self.title_text.size = 15
-            self.title_text.expand = self.is_pinned
+            self.title_text.expand = bool(self.is_pinned and self._hover_pin_btn is None)
             self._desc_text.size = 12
             self._desc_text.max_lines = 2
             self._desc_text.expand = False
             self._header_control = (
                 ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
-                if self.is_pinned and self.pin_icon is not None else self.title_text
+                if self.is_pinned and self.pin_icon is not None
+                else (
+                    ft.Container(content=self.title_text, padding=ft.Padding.only(right=18))
+                    if self._hover_pin_btn is not None
+                    else self.title_text
+                )
             )
             self._details_col.controls = [self._header_control, self._desc_text]
             self._details_col.alignment = ft.MainAxisAlignment.START
@@ -358,10 +374,32 @@ class FeatureCard(SurfaceContainer):
         local_x = e.local_position.x if hasattr(e, 'local_position') else 0
         local_y = e.local_position.y if hasattr(e, 'local_position') else 0
         
-        def close_menu(ev):
-            if menu_container in self.page.overlay:
+        def close_menu(ev=None):
+            active_menu = getattr(self, "_active_context_menu", None)
+            if active_menu is not None and self.page and active_menu in self.page.overlay:
+                self.page.overlay.remove(active_menu)
+                self._active_context_menu = None
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+            elif menu_container in (self.page.overlay if self.page else []):
                 self.page.overlay.remove(menu_container)
-                self.page.update()
+                self._active_context_menu = None
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+
+        # 若此前已有未关闭的右键菜单，先移除避免 overlay 泄漏
+        prev_menu = getattr(self, "_active_context_menu", None)
+        if prev_menu is not None and prev_menu in self.page.overlay:
+            self.page.overlay.remove(prev_menu)
+            self._active_context_menu = None
+        global_prev = getattr(self.page, "_feature_card_context_menu", None)
+        if global_prev is not None and global_prev in self.page.overlay:
+            self.page.overlay.remove(global_prev)
+            self.page._feature_card_context_menu = None
         
         def on_menu_click(ev):
             close_menu(ev)
@@ -446,6 +484,8 @@ class FeatureCard(SurfaceContainer):
             expand=True,
         )
         
+        self._active_context_menu = menu_container
+        self.page._feature_card_context_menu = menu_container
         self.page.overlay.append(menu_container)
         self.page.update()
     
@@ -455,17 +495,28 @@ class FeatureCard(SurfaceContainer):
             item.bgcolor = ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE)
         else:
             item.bgcolor = None
-        if self.page:
-            self.page.update()
+        if is_control_mounted(item):
+            try:
+                item.update()
+            except Exception:
+                pass
+        elif is_control_mounted(self):
+            try:
+                self.page.update()
+            except Exception:
+                pass
     
     def _on_card_hover(self, e: ft.HoverEvent) -> None:
         """悬停卡片时显示快捷置顶按钮（避免用户必须发现右键菜单）。"""
         if self._hover_pin_btn is None:
             return
         is_hovered = str(e.data).lower() == "true"
-        target_opacity = 1.0 if (is_hovered or self.is_pinned) else 0.0
-        if self._hover_pin_btn.opacity != target_opacity:
+        active = is_hovered or self.is_pinned
+        target_opacity = 1.0 if active else 0.0
+        target_ignore = not active
+        if self._hover_pin_btn.opacity != target_opacity or self._hover_pin_btn.ignore_interactions != target_ignore:
             self._hover_pin_btn.opacity = target_opacity
+            self._hover_pin_btn.ignore_interactions = target_ignore
             if is_control_mounted(self):
                 try:
                     self._hover_pin_btn.update()
@@ -481,33 +532,37 @@ class FeatureCard(SurfaceContainer):
             return
         
         self.is_pinned = not self.is_pinned
-        self.title_text.expand = self.is_pinned
-        if self.is_pinned:
-            if self.pin_icon is None:
-                self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+        if self._hover_pin_btn is None:
+            self.title_text.expand = self.is_pinned
+            if self.is_pinned:
+                if self.pin_icon is None:
+                    self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+                else:
+                    self.pin_icon.visible = True
+                self._details_col.controls[0] = ft.Row(
+                    controls=[self.title_text, self.pin_icon], spacing=4
+                )
             else:
-                self.pin_icon.visible = True
-            self._details_col.controls[0] = ft.Row(
-                controls=[self.title_text, self.pin_icon], spacing=4
-            )
+                if self.pin_icon is not None:
+                    self.pin_icon.visible = False
+                self._details_col.controls[0] = self.title_text
         else:
-            if self.pin_icon is not None:
-                self.pin_icon.visible = False
-            self._details_col.controls[0] = self.title_text
-
-        if self._hover_pin_btn is not None:
-            self._hover_pin_icon.name = ft.Icons.PUSH_PIN if self.is_pinned else ft.Icons.PUSH_PIN_OUTLINED
+            self._hover_pin_icon.icon = ft.Icons.PUSH_PIN if self.is_pinned else ft.Icons.PUSH_PIN_OUTLINED
             self._hover_pin_icon.color = ft.Colors.PRIMARY if self.is_pinned else ft.Colors.ON_SURFACE_VARIANT
             self._hover_pin_btn.tooltip = "取消置顶" if self.is_pinned else "置顶到首页"
             self._hover_pin_btn.opacity = 1.0 if self.is_pinned else 0.0
+            self._hover_pin_btn.ignore_interactions = not self.is_pinned
         
         # 调用回调通知父组件
         if self.on_pin_change:
             self.on_pin_change(self.tool_id, self.is_pinned)
         
-        if self.page:
+        if is_control_mounted(self):
             try:
                 self.update()
             except Exception:
-                self.page.update()
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
 

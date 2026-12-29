@@ -179,7 +179,7 @@ def test_reminder_keepalive_active_tools_and_mcp_and_view() -> None:
         real_cfg = ConfigService()
         real_cfg.get_data_dir = lambda: tmp_dir
         ov = OthersView(page, real_cfg, ft.Container())
-        assert len(ov.content.controls[0].controls) == len(ov._drop_tool_map)
+        assert len(ov._feature_grid.controls) == len(ov._drop_tool_map)
         ov.open_tool("reminder")
         assert ov.current_sub_view_type == "reminder"
         assert isinstance(ov.current_sub_view, ReminderView)
@@ -238,11 +238,18 @@ def test_cross_platform_desktop_notifier_command_safety(monkeypatch) -> None:
     assert calls[-1][0] == "osascript"
     assert '喝水 "提醒"' in calls[-1]
 
-    # Windows PowerShell WinRT Toast XML 转义校验
+    # Windows PowerShell WinRT Toast XML 转义校验（Base64 编码防单引号命令注入）
+    import base64 as _b64
+    import re as _re
     monkeypatch.setattr(desktop_notifier.sys, "platform", "win32")
-    assert desktop_notifier.send_system_notification("会议 <A&B>", '查看 "链接"') is True
+    assert desktop_notifier.send_system_notification("会议 <A&B>", "Bob's \"链接\"") is True
     ps_cmd = calls[-1][-1]
-    assert "&lt;A&amp;B&gt;" in ps_cmd
+    m_b64 = _re.search(r"FromBase64String\('([A-Za-z0-9+/=]+)'\)", ps_cmd)
+    assert m_b64 is not None
+    decoded_xml = _b64.b64decode(m_b64.group(1)).decode("utf-8")
+    assert "&lt;A&amp;B&gt;" in decoded_xml
+    assert "Bob&apos;s" in decoded_xml
+    assert "<A&B>" not in ps_cmd
 
     if sys.platform == "darwin":
         panel_cls, _bg_cls, _ctrl_cls = desktop_notifier._ensure_macos_banner_classes()

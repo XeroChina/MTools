@@ -18,6 +18,9 @@
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Downloads](https://img.shields.io/github/downloads/HG-ha/MTools/total?style=flat-square)](https://github.com/HG-ha/MTools/releases)
+[![QQ Channel](https://img.shields.io/badge/QQ%20Channel-Join-12B7F5?style=flat-square)](https://pd.qq.com/s/gr99cpb7i7)
+
+**[下载安装包](https://github.com/HG-ha/MTools/releases)** · **[加入 QQ 频道（公告 / 问答）](https://pd.qq.com/s/gr99cpb7i7)** · **[QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)**
 
 </div>
 
@@ -109,6 +112,7 @@
 #### 本地模型（Local AI Studio）
 - **七大离线模态**：原生驱动 `llama.cpp` 与 `stable-diffusion.cpp`，本地运行对话/思考、视觉多模态（看图/视频/文档 OCR）、文生图、文生视频、语音合成与零样本声音克隆、AI 音乐及 SVG 生成。
 - **内置 Agent 与沙箱**：模型可直接检索并调用 MTools 160+ 桌面工具与外部 MCP 服务，提供会话文件沙箱与操作前确认机制。
+- **长对话管理**：桌面聊天会按 token 预算保留最近问答，在接近窗口上限时用本机模型整理较早的内容。输入 `/context` 查看用量、摘要和会话固定要求，`/compact` 手动压缩，或输入 `/compact 保留接口约定和待办` 指定重点。原始聊天保留，可恢复。详情见[上下文管理](docs/chat-context.md)。
 - **双源市场与硬件适配**：聚合 ModelScope / HuggingFace，按显存与内存自动评估流畅度；支持 GGUF 头动态解析、多卷与 PLE 合并、独立 DiT 编码器/VAE 自动配对、断点续传与一键绑定为全局翻译/字幕 AI。
 
 #### 图片处理（35+ 项）
@@ -281,7 +285,7 @@ MTools 采用「**专用视觉/语音推理（ONNX Runtime + sherpa-onnx）**」
 
 **Made with Python & Flet**
 
-**作者**：[HG-ha](https://github.com/HG-ha) · [加入 QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)
+**作者**：[HG-ha](https://github.com/HG-ha) · [加入 QQ 频道](https://pd.qq.com/s/gr99cpb7i7) · [加入 QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)
 
 **如果这个项目对你有帮助，欢迎点亮右上角 Star 支持！**
 

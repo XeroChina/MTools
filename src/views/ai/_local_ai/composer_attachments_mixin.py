@@ -59,6 +59,8 @@ from services.local_ai_engine_service import (
     search_web_context,
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES
+from services._local_ai_engine.desktop_context import DesktopContext, checkpoint
+from utils.lifecycle import close_dialog
 from ._compat import pick_files
 from .helpers import (
     _friendly_model_name,
@@ -76,6 +78,11 @@ class LocalAiComposerAttachmentsMixin:
         dirty: list[ft.Control] = []
         loaded = self.engine_service.loaded_model
         is_running = bool(loaded and self.engine_service.is_llama_running)
+        if self._active_mode == "server" and hasattr(self, "compute_policy_txt"):
+            summary = self._format_compute_policy_summary()
+            if self.compute_policy_txt.value != summary:
+                self.compute_policy_txt.value = summary
+                dirty.append(self.compute_policy_txt)
         new_load_dis = self._is_loading_model or self._is_generating
         if self.load_btn.visible != is_running or self.load_btn.disabled != new_load_dis:
             self.load_btn.visible = is_running
@@ -94,7 +101,7 @@ class LocalAiComposerAttachmentsMixin:
             new_bg = ft.Colors.PRIMARY_CONTAINER
             new_txt = f"{cnt_prefix} · {pct}%{spd}"
             if not self.top_dl_pill_btn.visible or self.top_dl_pill_btn.bgcolor != new_bg:
-                self._top_dl_icon.name = new_icon_name
+                self._top_dl_icon.icon = new_icon_name
                 self._top_dl_icon.color = new_fg
                 self._top_dl_txt.value = new_txt
                 self._top_dl_txt.color = new_fg
@@ -102,8 +109,8 @@ class LocalAiComposerAttachmentsMixin:
                 self.top_dl_pill_btn.visible = True
                 dirty.append(self.top_dl_pill_btn)
             else:
-                if self._top_dl_icon.name != new_icon_name or self._top_dl_icon.color != new_fg:
-                    self._top_dl_icon.name = new_icon_name
+                if self._top_dl_icon.icon != new_icon_name or self._top_dl_icon.color != new_fg:
+                    self._top_dl_icon.icon = new_icon_name
                     self._top_dl_icon.color = new_fg
                     dirty.append(self._top_dl_icon)
                 if self._top_dl_txt.value != new_txt or self._top_dl_txt.color != new_fg:
@@ -120,7 +127,7 @@ class LocalAiComposerAttachmentsMixin:
                 or self.top_dl_pill_btn.bgcolor != new_bg
                 or self._top_dl_txt.value != new_txt
             ):
-                self._top_dl_icon.name = new_icon_name
+                self._top_dl_icon.icon = new_icon_name
                 self._top_dl_icon.color = new_fg
                 self._top_dl_txt.value = new_txt
                 self._top_dl_txt.color = new_fg
@@ -131,6 +138,8 @@ class LocalAiComposerAttachmentsMixin:
             if self.top_dl_pill_btn.visible:
                 self.top_dl_pill_btn.visible = False
                 dirty.append(self.top_dl_pill_btn)
+        if hasattr(self, "_refresh_gen_queue_pill"):
+            dirty.extend(self._refresh_gen_queue_pill())
         if dirty and hasattr(self, "_apply_top_bar_responsive_layout"):
             if self._apply_top_bar_responsive_layout(do_update=False):
                 dirty.append(self.mode_tabs)
@@ -182,13 +191,20 @@ class LocalAiComposerAttachmentsMixin:
         self._safe_update()
 
     def _on_toggle_load_click(self, e=None) -> None:
+        if self._is_generating or self._is_loading_model:
+            return
         if self.engine_service.loaded_model:
-            self.engine_service.unload_model()
+            if not self.engine_service.unload_model(force=False):
+                self._toast("当前模型仍在推理，请等任务完成后再释放内存")
+                return
             self._refresh_top_status()
             self._toast("已关闭后台模型并释放内存")
             self._safe_update()
 
     def _on_bind_global_ai_for_model(self, model_id: str) -> None:
+        if self._is_generating or self._is_loading_model:
+            self._toast("请先停止当前任务，再切换默认模型")
+            return
         rec = self.gguf_service.get_installed_model(model_id)
         if not rec:
             return
@@ -566,6 +582,8 @@ class LocalAiComposerAttachmentsMixin:
             self.send_btn.icon = ft.Icons.ARROW_UPWARD_ROUNDED
 
         self._render_attachments_bar()
+        if hasattr(self, "_refresh_send_queue_ui"):
+            self._refresh_send_queue_ui(do_update=False)
 
     def _on_toggle_thinking(self, e=None) -> None:
         self._enable_thinking = not self._enable_thinking
@@ -579,6 +597,7 @@ class LocalAiComposerAttachmentsMixin:
     def _on_toggle_web_search(self, e=None) -> None:
         self._enable_web_search = not self._enable_web_search
         self.config_service.set_config_value("local_ai_enable_web_search", self._enable_web_search)
+        self._web_label.value = "按需联网" if self._enable_web_search else "联网搜索"
         self.web_search_chip.bgcolor = ft.Colors.PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.SURFACE_CONTAINER_HIGH
         self._web_icon.color = ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT
         self._web_label.color = ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT
@@ -596,11 +615,142 @@ class LocalAiComposerAttachmentsMixin:
             return 0
         return int(self.engine_service.get_launch_params(mid).get("max_tokens", 4096))
 
+    def _handle_context_command(self, text: str, rec: dict[str, Any]) -> bool:
+        parts = text.split(maxsplit=1)
+        if not parts or parts[0] not in ("/compact", "/context"):
+            return False
+        if self._pending_images or self._pending_docs or self._pending_audios:
+            self._toast("请先移除附件，再使用上下文命令")
+            return True
+        session = self._current_session()
+        if parts[0] == "/context":
+            self.prompt_input.value = ""
+            self._safe_update(self.prompt_input)
+            self._show_context_details(session)
+            return True
+        focus = parts[1] if len(parts) == 2 else ""
+        if len(session["messages"]) - checkpoint(session).get("through", 0) < 3:
+            self._toast("暂无可压缩的旧对话，将保留最近一轮原文")
+            return True
+        if self.gen_queue.has_active_tasks():
+            self._toast("请等待当前生成任务结束后再压缩")
+            return True
+        self.prompt_input.value = ""
+        cancel = self._gen_cancel_event = threading.Event()
+        self._set_generating_ui(True)
+        self._toast("正在用本地模型压缩上下文，可点击停止")
+        self._safe_update()
+
+        def worker() -> None:
+            try:
+                self._ensure_engine_installed_blocking("llama_cpp", cancel_event=cancel)
+                self.engine_service.load_model(rec, desktop_chat=True, cancel_event=cancel)
+                data = DesktopContext(session, cancel).compact_now(self.engine_service, rec["id"], focus)
+                self.engine_service.save_sessions(self._sessions)
+                self._toast(f"已摘要前 {data['through']} 条消息，输入 /context 可查看")
+            except InterruptedError:
+                self._toast("已取消上下文压缩")
+            except Exception as exc:
+                self._toast(f"上下文压缩未完成：{exc}", error=True)
+            finally:
+                self._run_on_ui(self._finish_live_reply)
+
+        threading.Thread(target=worker, daemon=True, name="local-ai-compact").start()
+        return True
+
+    def _show_context_details(self, session: dict[str, Any]) -> None:
+        usage = session.get("context_usage") or {}
+        data = checkpoint(session)
+        lines = [f"已保存 {len(session['messages'])} 条原始消息，前 {data.get('through', 0)} 条已整理为摘要。"]
+        if usage:
+            lines.append(f"上次输入约 {usage['input']:,} / {usage['capacity']:,} tokens，"
+                         f"预留输出 {usage['reserved']:,} tokens。")
+            if usage.get("trimmed"):
+                lines.append(f"本次窗口额外略过了 {usage['trimmed']} 条早期消息。")
+            if usage.get("summary_omitted"):
+                lines.append("上次输入较长，未附带历史摘要。")
+            if usage.get("warning"):
+                lines.append("上次自动压缩未成功，仍保留之前的记录。")
+        rules = workspace_text_field(label="本会话固定要求（保留原文，不参与摘要）",
+                                     value=session.get("context_instructions", ""), multiline=True,
+                                     min_lines=2, max_lines=5)
+        body = [ft.Text("\n".join(lines), size=13), rules,
+                ft.Text("输入 /compact 可手动压缩。也可指定重点，例如 /compact 保留接口约定和待办事项。",
+                        size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+        if data:
+            body.extend([ft.Text("历史摘要", weight=ft.FontWeight.W_600),
+                         ft.Text(data["summary"], selectable=True, size=13)])
+
+        def save(_e=None, *, restore=False) -> None:
+            if self._is_generating:
+                return
+            session["context_instructions"] = (rules.value or "").strip()
+            if restore:
+                session.pop("context_checkpoint", None)
+                session.pop("context_usage", None)
+            self.engine_service.save_sessions(self._sessions)
+            close_dialog(self._saved_page, dialog)
+            self._refresh_max_tokens_chip_label()
+            self._safe_update()
+
+        actions = [ft.TextButton("恢复原始上下文", on_click=lambda e: save(e, restore=True))] if data else []
+        dialog = workspace_dialog(
+            self._saved_page, title="当前会话上下文", icon=ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
+            width=600, height=410, content=ft.Column(body, scroll=ft.ScrollMode.AUTO, spacing=12),
+            actions=[*actions, ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dialog)),
+                     ft.FilledButton("保存", on_click=save)],
+        )
+        self._saved_page.show_dialog(dialog)
+
+    def _on_context_settings(self, e=None) -> None:
+        rec = self._active_model_record()
+        if rec:
+            self._open_model_params_dialog(rec)
+        else:
+            self._switch_to_mode("server")
+
     def _refresh_max_tokens_chip_label(self) -> None:
         if not hasattr(self, "_max_tokens_label"):
             return
-        cur_mtok = self._effective_max_tokens_for_model()
-        self._max_tokens_label.value = f"输出 {format_max_tokens_label(cur_mtok)}"
+        rec = self._active_model_record()
+        cur_mtok = self._effective_max_tokens_for_model(rec)
+        requested = format_max_tokens_label(cur_mtok)
+        context = int(self.engine_service.get_launch_params(self._selected_model_id)["ctx_size"])
+        loaded = self.engine_service.loaded_model or {}
+        if loaded.get("id") != self._selected_model_id:
+            loaded = {}
+        native_ctx = int(loaded.get("llama_native_context") or ((rec or {}).get("gguf_meta") or {}).get("context_length") or 0)
+        actual = int(loaded.get("llama_context_size") or 0)
+        ctx = context if context > 0 else native_ctx or 8192
+        if context < 0:
+            label = f"按需至 {format_ctx_label(native_ctx)}" if native_ctx else "按需"
+            if actual:
+                label = f"{format_ctx_label(actual)} / {format_ctx_label(native_ctx)}" if native_ctx else format_ctx_label(actual)
+        else:
+            label = format_ctx_label(context)
+        self._context_label.value = f"上下文 {label}"
+        self.context_chip.visible = self.max_tokens_menu.visible
+        info = [f"设置：{format_ctx_label(context)}"]
+        if native_ctx:
+            info.append(f"模型原生上限：{format_ctx_label(native_ctx)}")
+        if actual:
+            info.append(f"当前每路：{format_ctx_label(actual)}")
+        usage = self._current_session().get("context_usage") or {}
+        if usage.get("capacity"):
+            fraction = usage["input"] / usage["capacity"]
+            info.append(f"上次输入 {usage['input']:,} tokens（{fraction:.0%}）")
+            if actual == usage["capacity"]:
+                self._context_label.value += f" · {fraction:.0%}"
+        if loaded.get("llama_memory_limit") and context < 0:
+            ctx = min(ctx, int(loaded["llama_memory_limit"]))
+            info.append(f"本次可用内存限制：{format_ctx_label(ctx)}")
+        self.context_chip.tooltip = " · ".join(info) + "。点击设置长度，输入 /context 查看用量，/compact 压缩历史。"
+        capped = ctx > 0 and cur_mtok > ctx and not (rec and is_image_to_svg_model(rec))
+        self._max_tokens_label.value = f"输出 ≤{format_ctx_label(ctx)}" if capped else f"输出 {requested}"
+        self.max_tokens_menu.tooltip = (
+            f"设置的输出上限为 {requested}，上下文上限为 {format_ctx_label(ctx)}。"
+            "历史消息、附件和思考会占用上下文，正文只能使用剩余空间。"
+        )
 
     def _apply_max_tokens_from_studio(self, tokens_val: int) -> None:
         """从对话输入框快捷胶囊修改最大输出长度：图转矢量模型写入专属覆盖，避免影响日常对话默认 4K。"""
@@ -648,7 +798,7 @@ class LocalAiComposerAttachmentsMixin:
         def _confirm(_e=None) -> None:
             try:
                 parsed = parse_max_tokens_input(tf.value, default=4096)
-                self._saved_page.pop_dialog()
+                close_dialog(self._saved_page, dlg)
                 self._apply_max_tokens_from_studio(parsed)
             except Exception as exc:
                 self._toast(str(exc), error=True)
@@ -661,7 +811,7 @@ class LocalAiComposerAttachmentsMixin:
             width=420,
             content=tf,
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("确定", on_click=_confirm),
             ],
         )
@@ -955,16 +1105,88 @@ class LocalAiComposerAttachmentsMixin:
             on_click=(lambda _: on_preview()) if on_preview is not None else None,
         )
 
-    def _annotated_refs_dir(self) -> Path:
-        cfg = getattr(self, "config_service", None)
-        if cfg is not None and hasattr(cfg, "get_data_dir"):
+    def _collect_protected_cache_paths(self) -> set[Path]:
+        """收集被当前待发附件、历史对话或生图/视频队列引用的缓存文件路径，防止修剪时误删。"""
+        protected: set[Path] = set()
+
+        def _add(raw: Any) -> None:
+            if not raw:
+                return
             try:
-                return Path(cfg.get_data_dir()) / "cache" / "annotated_refs"
+                protected.add(Path(str(raw)).resolve())
             except Exception:
                 pass
-        import tempfile
 
-        return Path(tempfile.gettempdir()) / "mtools_annotated_refs"
+        for attr in (
+            "_pending_images",
+            "_pending_audios",
+            "_pending_docs",
+            "_pending_ref_images",
+            "_pending_ref_videos",
+            "_pending_ref_audios",
+        ):
+            for p_item in getattr(self, attr, None) or []:
+                _add(p_item)
+        for attr in ("_pending_end_image", "_pending_speaker_audio"):
+            _add(getattr(self, attr, ""))
+
+        for sess in getattr(self, "_sessions", None) or []:
+            if not isinstance(sess, dict):
+                continue
+            for msg in sess.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                for list_k in ("images", "videos", "audios", "docs", "ref_images", "ref_videos", "ref_audios"):
+                    for p_item in msg.get(list_k) or []:
+                        _add(p_item)
+                for str_k in ("init_image", "end_image", "speaker_audio"):
+                    _add(msg.get(str_k))
+
+        gen_q = getattr(self, "gen_queue", None)
+        if gen_q is not None:
+            try:
+                for task in gen_q.list_tasks():
+                    params = task.params or {}
+                    for list_k in ("ref_images", "ref_videos", "ref_audios"):
+                        for p_item in params.get(list_k) or []:
+                            _add(p_item)
+                    _add(params.get("end_image"))
+            except Exception:
+                pass
+        return protected
+
+    def _prune_cache_dir(self, base: Path, *, keep_count: int = 80) -> None:
+        try:
+            protected = self._collect_protected_cache_paths()
+            existing = sorted(
+                (p for p in base.iterdir() if p.is_file() and not p.is_symlink()),
+                key=lambda x: x.stat().st_mtime,
+            )
+            for stale in existing[:-keep_count]:
+                try:
+                    if stale.resolve() in protected:
+                        continue
+                except Exception:
+                    continue
+                stale.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _annotated_refs_dir(self) -> Path:
+        cfg = getattr(self, "config_service", None)
+        base: Optional[Path] = None
+        if cfg is not None and hasattr(cfg, "get_data_dir"):
+            try:
+                base = Path(cfg.get_data_dir()) / "cache" / "annotated_refs"
+            except Exception:
+                base = None
+        if base is None:
+            import tempfile
+
+            base = Path(tempfile.gettempdir()) / "mtools_annotated_refs"
+        base.mkdir(parents=True, exist_ok=True)
+        self._prune_cache_dir(base, keep_count=80)
+        return base
 
     def _replace_pending_ref_image(self, index: int, new_path: Path) -> None:
         p_str = str(new_path)
@@ -1208,7 +1430,7 @@ class LocalAiComposerAttachmentsMixin:
             except Exception as exc:
                 self._toast(f"保存音色失败: {exc}", error=True)
                 return
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             rec = self._active_model_record()
             ref_pol = self._active_reference_policy(rec)
             self._populate_tts_voice_dropdown(rec, ref_pol)
@@ -1239,7 +1461,7 @@ class LocalAiComposerAttachmentsMixin:
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存音色", icon=ft.Icons.BOOKMARK_ADDED_ROUNDED, on_click=_do_save),
             ],
         )
@@ -1524,15 +1746,7 @@ class LocalAiComposerAttachmentsMixin:
 
             base = Path(tempfile.gettempdir()) / "mtools_pasted_media"
         base.mkdir(parents=True, exist_ok=True)
-        try:
-            existing = sorted(
-                (p for p in base.iterdir() if p.is_file()),
-                key=lambda x: x.stat().st_mtime,
-            )
-            for stale in existing[:-80]:
-                stale.unlink(missing_ok=True)
-        except Exception:
-            pass
+        self._prune_cache_dir(base, keep_count=80)
         return base
 
     def _save_pasted_file_bytes(self, name: str, mime_type: str, raw_bytes: bytes) -> Optional[Path]:

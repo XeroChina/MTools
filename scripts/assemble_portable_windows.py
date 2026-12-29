@@ -14,6 +14,8 @@ PORTABLE_FLAG_TEXT = (
     "Keep this file to store all configuration, logs, caches, models, and user data in ./Data.\n"
     "Delete this file to fall back to the system user directory.\n"
 )
+COMPRESS_SCRIPT_NAME = "compress_portable.bat"
+COMPRESS_SCRIPT_SOURCE = Path(__file__).resolve().parent / COMPRESS_SCRIPT_NAME
 
 
 def _verify_x64_gui_pe(exe_path: Path) -> None:
@@ -74,6 +76,9 @@ def assemble_portable_windows(
     data_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(launcher_exe, out_dir / "MTools.exe")
     (out_dir / "portable").write_text(PORTABLE_FLAG_TEXT, encoding="utf-8")
+    if not COMPRESS_SCRIPT_SOURCE.is_file():
+        raise FileNotFoundError(f"Missing portable compress script: {COMPRESS_SCRIPT_SOURCE}")
+    shutil.copy2(COMPRESS_SCRIPT_SOURCE, out_dir / COMPRESS_SCRIPT_NAME)
 
     # Strict layout verification
     if not (out_dir / "MTools.exe").is_file():
@@ -84,13 +89,15 @@ def assemble_portable_windows(
         raise RuntimeError("Root portable flag file missing after assembly")
     if not (out_dir / "Data").is_dir():
         raise RuntimeError("Root Data/ directory missing after assembly")
+    if not (out_dir / COMPRESS_SCRIPT_NAME).is_file():
+        raise RuntimeError(f"Root {COMPRESS_SCRIPT_NAME} missing after assembly")
     if not (program_dir / "MTools.exe").is_file():
         raise RuntimeError("Program/MTools.exe missing after assembly")
     if not (program_dir / "flutter_windows.dll").is_file():
         raise RuntimeError("Program/flutter_windows.dll missing after assembly")
 
     top_entries = {p.name for p in out_dir.iterdir()}
-    expected = {"MTools.exe", "portable", "Data", "Program"}
+    expected = {"MTools.exe", "portable", "compress_portable.bat", "Data", "Program"}
     if top_entries != expected:
         raise RuntimeError(f"Unexpected root entries {sorted(top_entries)} != {sorted(expected)}")
 

@@ -66,7 +66,15 @@ class LocalAiStudioLayoutMixin:
 
         # 顶栏实时下载进度胶囊（跨标签页随时可见，点击直达「我的模型」管理下载）
         self._top_dl_icon = ft.Icon(ft.Icons.DOWNLOADING_ROUNDED, size=14, color=ft.Colors.ON_PRIMARY_CONTAINER)
-        self._top_dl_txt = ft.Text("", size=11, weight=ft.FontWeight.W_600, color=ft.Colors.ON_PRIMARY_CONTAINER, no_wrap=True)
+        self._top_dl_txt = ft.Text(
+            "",
+            size=11,
+            weight=ft.FontWeight.W_600,
+            color=ft.Colors.ON_PRIMARY_CONTAINER,
+            no_wrap=True,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
         self.top_dl_pill_btn = SurfaceContainer(
             surface_role="card",
             height=30,
@@ -85,6 +93,7 @@ class LocalAiStudioLayoutMixin:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
+        self._init_gen_queue_ui_controls()
 
         # 仅当模型常驻内存时才显示「释放内存」按钮，跟随自定义外观且窄窗口自动折叠文字
         self.load_btn = WorkspaceActionPill(
@@ -130,6 +139,7 @@ class LocalAiStudioLayoutMixin:
                     ft.Container(
                         content=ft.Row(
                             controls=[
+                                self.top_queue_pill_btn,
                                 self.top_dl_pill_btn,
                                 self.model_dropdown,
                                 self.load_btn,
@@ -207,9 +217,22 @@ class LocalAiStudioLayoutMixin:
         if self.load_btn.visible:
             right_w += 40.0 if self.load_btn.is_compact else 94.0
         if self.top_dl_pill_btn.visible:
-            right_w += 164.0
-
-        avail_tabs = max(150.0, w - right_w - 14.0)
+            right_w += 210.0
+        if getattr(self, "top_queue_pill_btn", None) is not None and self.top_queue_pill_btn.visible:
+            right_w += 180.0
+        both_pills = self.top_dl_pill_btn.visible and (
+            getattr(self, "top_queue_pill_btn", None) is not None and self.top_queue_pill_btn.visible
+        )
+        if both_pills and w < 1290.0:
+            if self.load_btn.set_compact(True, do_update=do_update):
+                changed = True
+            target_dd_w = min(target_dd_w, 152)
+            if self.model_dropdown.width != target_dd_w:
+                self.model_dropdown.width = target_dd_w
+                changed = True
+                if do_update:
+                    self._safe_update(self.model_dropdown)
+        avail_tabs = max(140.0, w - right_w - 16.0)
         tabs_changed = self.mode_tabs.set_available_width(avail_tabs, do_update=do_update)
         return changed or tabs_changed
 
@@ -287,11 +310,30 @@ class LocalAiStudioLayoutMixin:
         )
 
         self.welcome_box = ft.Container(expand=True, alignment=ft.Alignment.CENTER)
+        self._chat_previous = ft.IconButton(
+            ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, tooltip="查看更早的消息", icon_size=18,
+            width=30, height=30, padding=0, on_click=lambda _: self._move_chat_window(-1),
+        )
+        self._chat_next = ft.IconButton(
+            ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, tooltip="查看更新的消息", icon_size=18,
+            width=30, height=30, padding=0, on_click=lambda _: self._move_chat_window(1),
+        )
+        self._chat_range = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True)
+        self._chat_latest = ft.TextButton(
+            "回到最新", icon=ft.Icons.VERTICAL_ALIGN_BOTTOM_ROUNDED,
+            height=30, on_click=lambda _: self._move_chat_window(0),
+        )
+        self._chat_nav = ft.Row(
+            [self._chat_previous, self._chat_range, self._chat_next, self._chat_latest],
+            alignment=ft.MainAxisAlignment.CENTER, spacing=4, visible=False,
+        )
+        # 使用有界 Column 以支持高度不同的 Markdown、媒体气泡按 ScrollKey 定位。
         self.messages_col = ft.Column(
             spacing=10,
             scroll=ft.ScrollMode.AUTO,
-            auto_scroll=True,
-            on_scroll=self._on_messages_scroll,
+            auto_scroll=False,
+            scroll_interval=60,
+            on_scroll=self._handle_chat_scroll,
             expand=True,
             visible=False,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -401,6 +443,16 @@ class LocalAiStudioLayoutMixin:
                 ft.dropdown.Option("0.85", "0.85 (大幅重构)"),
             ],
         )
+        self.img_format_dropdown = workspace_dropdown(
+            label="输出格式",
+            width=136,
+            value="png",
+            options=[
+                ft.dropdown.Option("png", "PNG (无损)"),
+                ft.dropdown.Option("jpg", "JPG (高画质)"),
+                ft.dropdown.Option("webp", "WebP (轻量)"),
+            ],
+        )
         self.img_ref_hint_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
         self.image_gen_bar = ft.Row(
             controls=[
@@ -409,6 +461,7 @@ class LocalAiStudioLayoutMixin:
                 self.img_custom_h_tf,
                 self.steps_dropdown,
                 self.img_custom_steps_tf,
+                self.img_format_dropdown,
                 self.init_img_btn,
                 self.img_strength_dropdown,
                 self.img_ref_hint_txt,
@@ -423,7 +476,7 @@ class LocalAiStudioLayoutMixin:
         # AI 视频工具栏（无参考素材时展示明确像素与秒数；挂载参考图/视频后自动插入并切换至「跟随参考比例 / 时长」）
         self.video_aspect_dropdown = workspace_dropdown(
             label="视频分辨率",
-            width=222,
+            width=256,
             value="480x272",
             options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
             on_select=self._on_vid_resolution_change,
@@ -467,6 +520,19 @@ class LocalAiStudioLayoutMixin:
                 ft.dropdown.Option("35", "35 步 (高精)"),
             ],
         )
+        self.video_format_dropdown = workspace_dropdown(
+            label="输出格式",
+            width=154,
+            value="mp4",
+            options=[
+                ft.dropdown.Option("mp4", "MP4 (通用)"),
+                ft.dropdown.Option("mov", "MOV (苹果/剪辑)"),
+                ft.dropdown.Option("mkv", "MKV (无损封装)"),
+                ft.dropdown.Option("webm", "WebM (VP9 网页)"),
+                ft.dropdown.Option("gif", "GIF (动图)"),
+                ft.dropdown.Option("webp", "WebP (轻量动图)"),
+            ],
+        )
         self.video_init_btn = ft.OutlinedButton(
             "首帧图片",
             icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
@@ -503,6 +569,7 @@ class LocalAiStudioLayoutMixin:
                 self.video_frames_dropdown,
                 self.video_custom_sec_tf,
                 self.video_steps_dropdown,
+                self.video_format_dropdown,
                 self.video_init_btn,
                 self.video_end_btn,
                 self.video_ref_vid_btn,
@@ -866,7 +933,7 @@ class LocalAiStudioLayoutMixin:
             color=ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT,
         )
         self._web_label = ft.Text(
-            "联网搜索",
+            "按需联网" if self._enable_web_search else "联网搜索",
             size=11,
             weight=ft.FontWeight.W_600 if self._enable_web_search else ft.FontWeight.W_400,
             color=ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT,
@@ -879,10 +946,22 @@ class LocalAiStudioLayoutMixin:
             border_radius=14,
             padding=ft.Padding.symmetric(horizontal=9, vertical=4),
             ink=True,
-            tooltip="开启后自动联网检索最新网页资讯并附带网页参考来源",
+            tooltip="开启后仅在明确要求搜索、复查或询问最新版本、实时天气等信息时联网。点击可切换。",
             on_click=self._on_toggle_web_search,
         )
 
+        self._context_label = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.context_chip = SurfaceContainer(
+            surface_role="card",
+            content=ft.Row([
+                self._context_label,
+                ft.Icon(ft.Icons.TUNE_ROUNDED, size=14, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=4, tight=True),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=14, padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            ink=True, on_click=self._on_context_settings,
+        )
         init_max_tok = int(self.engine_service.get_launch_params(self._selected_model_id).get("max_tokens", 4096))
         self._max_tokens_label = ft.Text(
             f"输出 {format_max_tokens_label(init_max_tok)}",
@@ -964,6 +1043,7 @@ class LocalAiStudioLayoutMixin:
                                         self.think_chip,
                                         self.web_search_chip,
                                         self.max_tokens_menu,
+                                        self.context_chip,
                                         self.attach_img_btn,
                                         self.attach_audio_btn,
                                         self.attach_doc_btn,
@@ -995,6 +1075,7 @@ class LocalAiStudioLayoutMixin:
             ft.Column(
                 controls=[
                     self.welcome_box,
+                    self._chat_nav,
                     self.messages_col,
                     composer_card,
                 ],
@@ -1321,8 +1402,6 @@ class LocalAiStudioLayoutMixin:
             self._render_mcp_detail_pane()
         elif mode == "server":
             self._refresh_server_pane_ui()
-            if hasattr(self, "compute_policy_txt"):
-                self.compute_policy_txt.value = self._format_compute_policy_summary()
         else:
             self._render_current_conversation()
 

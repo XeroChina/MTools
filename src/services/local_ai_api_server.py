@@ -25,10 +25,13 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import socket
 import tempfile
 import threading
@@ -48,7 +51,6 @@ from services.local_ai_engine_service import (
     LocalAiEngineService,
     _enrich_record_gguf_meta,
     format_ctx_label,
-    prepare_unlimited_svg_messages,
 )
 from utils.lifecycle import AppLifecycleRegistry
 
@@ -100,17 +102,39 @@ def get_lan_ip() -> str:
     return "127.0.0.1"
 
 
-def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[Optional[Path], Optional[Path]]:
-    """将请求中的本地文件路径或 Data URI / Base64 字符串解析为可读 Path。
+_MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024
+_MAX_JSON_BODY_BYTES = 100 * 1024 * 1024
+
+
+def _decode_media_input_to_path(
+    raw_val: str,
+    *,
+    default_suffix: str,
+    allow_local_paths: bool = False,
+    allowed_roots: Optional[list[Path]] = None,
+) -> tuple[Optional[Path], Optional[Path]]:
+    """将请求中的 Data URI / Base64 字符串（或显式开启且受目录约束的本地路径）解析为可读 Path。
 
     返回 (resolved_path, temp_file_to_cleanup)。
     """
     val = (raw_val or "").strip()
     if not val:
         return None, None
-    p = Path(val)
-    if len(val) < 1024 and not val.startswith("data:") and p.is_file():
-        return p, None
+    if not val.startswith("data:") and len(val) < 1024:
+        p = Path(val)
+        looks_like_path = p.is_absolute() or "/" in val or "\\" in val or p.exists()
+        if looks_like_path:
+            if not allow_local_paths:
+                raise ValueError(
+                    "出于安全限制，默认禁止通过 API 传入本地文件路径，请改用 Data URI 或 Base64 上传媒体内容"
+                )
+            resolved = p.expanduser().resolve()
+            roots = [r.resolve() for r in (allowed_roots or [])]
+            if not roots or not any(resolved.is_relative_to(r) for r in roots):
+                raise ValueError("所传本地文件路径不在允许的媒体目录范围内")
+            if not resolved.is_file():
+                raise ValueError(f"本地文件不存在: {resolved.name}")
+            return resolved, None
 
     b64_payload = val
     suffix = default_suffix
@@ -121,7 +145,15 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
             if f"/{ext}" in h_low:
                 suffix = f".{ext}"
                 break
-    raw_bytes = base64.b64decode(b64_payload)
+    compact_b64 = "".join(b64_payload.split())
+    if len(compact_b64) > (_MAX_MEDIA_UPLOAD_BYTES * 4) // 3 + 16:
+        raise ValueError("上传的媒体数据超出大小限制（最大 64 MB）")
+    try:
+        raw_bytes = base64.b64decode(compact_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"无效的 Base64 或 Data URI 媒体输入（默认不允许裸本地路径）: {exc}") from exc
+    if len(raw_bytes) > _MAX_MEDIA_UPLOAD_BYTES:
+        raise ValueError("上传的媒体数据超出大小限制（最大 64 MB）")
     fd, tmp_name = tempfile.mkstemp(prefix="mtools_api_", suffix=suffix)
     tmp_path = Path(tmp_name)
     try:
@@ -133,7 +165,13 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
     return tmp_path, tmp_path
 
 
-def _decode_media_list_to_paths(raw_val: Any, *, default_suffix: str) -> tuple[list[Path], list[Path]]:
+def _decode_media_list_to_paths(
+    raw_val: Any,
+    *,
+    default_suffix: str,
+    allow_local_paths: bool = False,
+    allowed_roots: Optional[list[Path]] = None,
+) -> tuple[list[Path], list[Path]]:
     """将单个字符串或字符串数组解析为本地 Path 列表，并返回需清理的临时文件列表。"""
     if not raw_val:
         return [], []
@@ -145,7 +183,12 @@ def _decode_media_list_to_paths(raw_val: Any, *, default_suffix: str) -> tuple[l
             s = str(item or "").strip()
             if not s:
                 continue
-            p, tmp_p = _decode_media_input_to_path(s, default_suffix=default_suffix)
+            p, tmp_p = _decode_media_input_to_path(
+                s,
+                default_suffix=default_suffix,
+                allow_local_paths=allow_local_paths,
+                allowed_roots=allowed_roots,
+            )
             if p is not None:
                 resolved.append(p)
             if tmp_p is not None:
@@ -185,7 +228,8 @@ def build_model_api_spec(
     quant = str(rec.get("quant") or "GGUF").strip()
     native_ctx = int(meta.get("context_length") or 0)
     lp = dict(launch_params or {})
-    eff_ctx = int(lp.get("ctx_size") or 8192)
+    configured_ctx = int(lp.get("ctx_size", -1))
+    eff_ctx = configured_ctx if configured_ctx > 0 else native_ctx or 8192
     eff_max_tokens = int(lp.get("max_tokens", 4096))
     ref_policy = resolve_model_reference_policy(rec, ctx_size=eff_ctx)
     is_img2svg = is_image_to_svg_model(rec)
@@ -212,7 +256,7 @@ def build_model_api_spec(
     if cap in ("chat", "vision", "svg"):
         if native_ctx > 0:
             traits.append({"label": "原生最大上下文", "value": f"{format_ctx_label(native_ctx)} ({native_ctx} tokens)"})
-        traits.append({"label": "当前加载上下文", "value": "原生上限" if eff_ctx <= 0 else f"{format_ctx_label(eff_ctx)} ({eff_ctx} tokens)"})
+        traits.append({"label": "上下文设置", "value": format_ctx_label(configured_ctx)})
         has_img_in = "图片" in in_mods
         has_vid_in = "视频" in in_mods
 
@@ -243,7 +287,7 @@ def build_model_api_spec(
         ]
         notes.append("该接口底层直接转发至 llama-server，所有 llama.cpp 原生扩展字段（如 grammar、json_schema、mirostat、n_Keep 等）均100%无损透传。")
         if is_img2svg:
-            notes.append("该模型为图转矢量 SVG 专用视觉模型：网关会自动将输入图片做透明转白底并填充至 2048×2048 灰底画布，按单轮 SVG: 协议转发，建议 temperature=0（图标/线稿/图表）或 0.3~0.6（插画/照片）。")
+            notes.append("该模型为图转矢量 SVG 专用视觉模型：请由调用方准备好 2048×2048 灰底图片和单轮 SVG: 提示词，网关原样转发，建议 temperature=0（图标/线稿/图表）或 0.3~0.6（插画/照片）。")
         notes.append(f"同时兼容 Ollama 协议：POST {gateway_root}/api/chat 与 POST {gateway_root}/api/generate（支持 options.temperature / options.num_predict 等）。")
 
         if is_img2svg:
@@ -779,6 +823,9 @@ class LocalAiApiServer:
         "port": 11435,
         "allow_lan": False,
         "api_key": "",
+        "allow_unauthenticated": False,
+        "allow_local_paths": False,
+        "cors_origins": [],
         "auto_start_server": False,
         "auto_load_model_id": "",
     }
@@ -870,11 +917,26 @@ class LocalAiApiServer:
             launch_params=eng.get_launch_params(str(chosen.get("id") or "")),
         )
 
+    def _media_input_policy(self) -> tuple[bool, list[Path]]:
+        cfg = self.get_config()
+        allow_local = bool(cfg.get("allow_local_paths", False))
+        if not allow_local:
+            return False, []
+        d_dir = Path(self.config_service.get_data_dir())
+        o_dir = Path(self.config_service.get_output_dir())
+        return True, [
+            o_dir / "ai_studio",
+            d_dir / "cache" / "pasted_media",
+            d_dir / "cache" / "annotated_refs",
+        ]
+
     def start(self, *, port: Optional[int] = None, allow_lan: Optional[bool] = None) -> str:
         cfg = self.get_config()
         target_port = int(port if port is not None else cfg.get("port", 11435))
         target_lan = bool(allow_lan if allow_lan is not None else cfg.get("allow_lan", False))
         target_host = "0.0.0.0" if target_lan else "127.0.0.1"
+        if not bool(cfg.get("allow_unauthenticated", False)) and not str(cfg.get("api_key") or "").strip():
+            self.save_config({"api_key": secrets.token_urlsafe(24)})
 
         with self._lock:
             if self.is_running and self._bound_port == target_port and self._bound_host == target_host:
@@ -890,9 +952,24 @@ class LocalAiApiServer:
                     pass
 
                 def _send_cors(self) -> None:
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+                    origin = str(self.headers.get("Origin") or "").strip()
+                    if not origin:
+                        return
+                    allowed = {
+                        f"http://127.0.0.1:{outer._bound_port}",
+                        f"http://localhost:{outer._bound_port}",
+                    }
+                    extra = outer.get_config().get("cors_origins") or []
+                    if isinstance(extra, list):
+                        for item in extra:
+                            s = str(item or "").strip().rstrip("/")
+                            if s and s != "*":
+                                allowed.add(s)
+                    if origin.rstrip("/") in allowed:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
 
                 def _send_json(self, status: int, payload: Any) -> None:
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -913,22 +990,32 @@ class LocalAiApiServer:
                     self.wfile.write(body)
 
                 def _check_auth(self) -> bool:
-                    expected_key = str(outer.get_config().get("api_key") or "").strip()
+                    cfg_now = outer.get_config()
+                    expected_key = str(cfg_now.get("api_key") or "").strip()
                     if not expected_key:
-                        return True
+                        if bool(cfg_now.get("allow_unauthenticated", False)):
+                            return True
+                        self._send_json(401, {"error": {"message": "API key required", "type": "authentication_error"}})
+                        return False
                     auth = str(self.headers.get("Authorization") or "").strip()
                     token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
-                    if token == expected_key:
+                    if token and hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8")):
                         return True
                     self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
                     return False
 
                 def _read_json_body(self) -> dict[str, Any]:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length <= 0:
+                    raw_len = (self.headers.get("Content-Length") or "0").strip()
+                    length = int(raw_len)
+                    if length < 0 or length > _MAX_JSON_BODY_BYTES:
+                        raise ValueError("Invalid or oversized Content-Length")
+                    if length == 0:
                         return {}
                     raw = self.rfile.read(length)
-                    return json.loads(raw.decode("utf-8", errors="replace"))
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON body must be an object")
+                    return data
 
                 def do_OPTIONS(self) -> None:
                     self.send_response(204)
@@ -1075,7 +1162,7 @@ class LocalAiApiServer:
                         return
 
                     try:
-                        if path in ("/v1/chat/completions", "/v1/embeddings"):
+                        if path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
                             outer._handle_openai_llama_proxy(self, path, body)
                         elif path in ("/v1/images/generations", "/v1/images/edits"):
                             outer._handle_openai_image_gen(self, body)
@@ -1164,35 +1251,21 @@ class LocalAiApiServer:
     def _handle_openai_llama_proxy(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
         rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
-        upstream_base = eng.api_base_url
-        if not upstream_base:
-            raise RuntimeError("本地推理后端未就绪")
-
         # 如请求携带 keep_alive=0，回答完毕后立即卸载释放内存
-        keep_alive = body.pop("keep_alive", None)
-        if path == "/v1/chat/completions" and is_image_to_svg_model(rec):
-            body = dict(body)
-            try:
-                body["messages"] = prepare_unlimited_svg_messages(list(body.get("messages") or []))
-            except ValueError as ve:
-                handler._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
-                return
-            body.setdefault("temperature", 0.0)
-            body.setdefault("top_p", 1.0)
-            body.setdefault("top_k", 0)
-            body.setdefault("min_p", 0.0)
-            body.setdefault("repeat_penalty", 1.0)
-            body.pop("chat_template_kwargs", None)
-        upstream_url = f"{upstream_base}{path[3:]}"  # /v1/chat/completions -> /chat/completions
-        is_stream = bool(body.get("stream", False)) and path == "/v1/chat/completions"
+        keep_alive = body.get("keep_alive")
+        is_stream = bool(body.get("stream", False)) and path != "/v1/embeddings"
 
         try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=300.0, write=30.0, pool=5.0)) as client:
+            inf_timeout_s = eng.get_inference_timeout_s()
+            read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
+            timeout = httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)
+            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+                upstream_url = f"{base}{path[3:]}"
                 if is_stream:
                     with client.stream("POST", upstream_url, json=body) as resp:
                         handler.send_response(resp.status_code)
                         handler._send_cors()
-                        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        handler.send_header("Content-Type", resp.headers.get("content-type", "text/event-stream; charset=utf-8"))
                         handler.send_header("Cache-Control", "no-cache")
                         handler.send_header("Connection", "close")
                         handler.end_headers()
@@ -1211,9 +1284,8 @@ class LocalAiApiServer:
                     handler.end_headers()
                     handler.wfile.write(raw_out)
         finally:
-            eng._last_active_ts = time.monotonic()
             if keep_alive == 0 or str(keep_alive) == "0":
-                eng.unload_model()
+                eng.unload_model(force=False, expected_id=rec["id"])
 
     def _handle_openai_image_gen(self, handler, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
@@ -1252,8 +1324,18 @@ class LocalAiApiServer:
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
         strength = float(body.get("strength") if body.get("strength") is not None else 0.72)
 
-        init_path, tmp_cleanup = _decode_media_input_to_path(raw_init, default_suffix=".png")
-        ref_paths, ref_cleanups = _decode_media_list_to_paths(raw_refs, default_suffix=".png")
+        allow_local, allowed_roots = self._media_input_policy()
+        init_path, tmp_cleanup = _decode_media_input_to_path(
+            raw_init, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+        )
+        try:
+            ref_paths, ref_cleanups = _decode_media_list_to_paths(
+                raw_refs, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+        except Exception:
+            if tmp_cleanup is not None:
+                tmp_cleanup.unlink(missing_ok=True)
+            raise
         try:
             res = eng.generate_image(
                 rec,
@@ -1342,15 +1424,41 @@ class LocalAiApiServer:
         neg_prompt = str(body.get("negative_prompt") or "")
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
 
-        init_path, tmp_init = _decode_media_input_to_path(raw_init, default_suffix=".png")
-        end_path, tmp_end = _decode_media_input_to_path(raw_end, default_suffix=".png")
-        drv_path, tmp_drv = _decode_media_input_to_path(raw_drv_aud, default_suffix=".wav")
-        ctrl_path, tmp_ctrl = _decode_media_input_to_path(raw_ctrl_vid, default_suffix=".mp4")
-        ref_imgs, c_imgs = _decode_media_list_to_paths(body.get("ref_images"), default_suffix=".png")
-        ref_vids, c_vids = _decode_media_list_to_paths(body.get("ref_videos"), default_suffix=".mp4")
-        ref_auds, c_auds = _decode_media_list_to_paths(body.get("ref_audios"), default_suffix=".wav")
-        all_cleanups = [x for x in (tmp_init, tmp_end, tmp_drv, tmp_ctrl, *c_imgs, *c_vids, *c_auds) if x is not None]
+        allow_local, allowed_roots = self._media_input_policy()
+        all_cleanups: list[Path] = []
         try:
+            init_path, tmp_init = _decode_media_input_to_path(
+                raw_init, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_init:
+                all_cleanups.append(tmp_init)
+            end_path, tmp_end = _decode_media_input_to_path(
+                raw_end, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_end:
+                all_cleanups.append(tmp_end)
+            drv_path, tmp_drv = _decode_media_input_to_path(
+                raw_drv_aud, default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_drv:
+                all_cleanups.append(tmp_drv)
+            ctrl_path, tmp_ctrl = _decode_media_input_to_path(
+                raw_ctrl_vid, default_suffix=".mp4", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_ctrl:
+                all_cleanups.append(tmp_ctrl)
+            ref_imgs, c_imgs = _decode_media_list_to_paths(
+                body.get("ref_images"), default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_imgs)
+            ref_vids, c_vids = _decode_media_list_to_paths(
+                body.get("ref_videos"), default_suffix=".mp4", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_vids)
+            ref_auds, c_auds = _decode_media_list_to_paths(
+                body.get("ref_audios"), default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_auds)
             res = eng.generate_video(
                 rec,
                 prompt,
@@ -1424,7 +1532,10 @@ class LocalAiApiServer:
         rep_pen = float(body["repeat_penalty"]) if body.get("repeat_penalty") is not None else None
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
 
-        ref_path, tmp_cleanup = _decode_media_input_to_path(raw_ref_audio, default_suffix=".wav")
+        allow_local, allowed_roots = self._media_input_policy()
+        ref_path, tmp_cleanup = _decode_media_input_to_path(
+            raw_ref_audio, default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+        )
         try:
             res = eng.generate_audio(
                 rec,
@@ -1509,60 +1620,47 @@ class LocalAiApiServer:
     def _handle_ollama_chat_or_gen(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
         rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
-        if path == "/api/generate":
-            messages: list[dict[str, Any]] = []
-            if body.get("system"):
-                messages.append({"role": "system", "content": str(body["system"])})
-            messages.append({"role": "user", "content": str(body.get("prompt") or "")})
-        else:
-            messages = list(body.get("messages") or [])
+        from services._local_ai_engine.ollama_adapter import ollama_request, ollama_response
 
-        opts = dict(body.get("options") or {})
-        lp = eng.get_launch_params(str(rec["id"]))
-        temp = float(opts.get("temperature") if opts.get("temperature") is not None else body.get("temperature", lp.get("temperature", 0.7)))
-        raw_np = opts.get("num_predict") if opts.get("num_predict") is not None else body.get("max_tokens")
-        max_tok = int(raw_np) if raw_np is not None else int(lp.get("max_tokens", 4096))
-
-        # 若携带了 top_p / top_k / min_p / repeat_penalty / seed / stop 等高级采样项，直接转发至 llama-server /chat/completions
-        upstream_base = eng.api_base_url
-        has_adv_opts = any(k in opts for k in ("top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"))
-        if upstream_base and has_adv_opts:
-            wire_req: dict[str, Any] = {
-                "messages": messages,
-                "temperature": temp,
-                "stream": False,
-                "chat_template_kwargs": {"enable_thinking": bool(body.get("think", False))},
-            }
-            if max_tok > 0:
-                wire_req["max_tokens"] = max_tok
-            for k in ("top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"):
-                if opts.get(k) is not None:
-                    wire_req[k] = opts[k]
-            with httpx.Client(timeout=180.0) as client:
-                r = client.post(f"{upstream_base}/chat/completions", json=wire_req)
-                r.raise_for_status()
-                ans_text = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-        else:
-            res = eng.stream_chat_completion(
-                messages,
-                temperature=temp,
-                max_tokens=max_tok,
-                enable_thinking=bool(body.get("think", False)),
-            )
-            ans_text = res["answer"]
-
-        if str(body.get("keep_alive")) == "0":
-            eng.unload_model()
-        payload: dict[str, Any] = {
-            "model": rec["id"],
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "done": True,
-        }
-        if path == "/api/generate":
-            payload["response"] = ans_text
-        else:
-            payload["message"] = {"role": "assistant", "content": ans_text}
-        handler._send_json(200, payload)
+        endpoint, wire = ollama_request(path, body)
+        timeout = httpx.Timeout(connect=5.0, read=eng.get_inference_timeout_s() or None, write=30.0, pool=5.0)
+        try:
+            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+                url = base + endpoint
+                if not wire.get("stream"):
+                    response = client.post(url, json=wire)
+                    data = response.json()
+                    if response.is_error:
+                        handler._send_json(response.status_code, data)
+                    else:
+                        handler._send_json(200, ollama_response(path, rec["id"], data, stream=False))
+                    return
+                with client.stream("POST", url, json=wire) as response:
+                    if response.is_error:
+                        response.read()
+                        handler._send_json(response.status_code, response.json())
+                        return
+                    handler.send_response(200)
+                    handler._send_cors()
+                    handler.send_header("Content-Type", "application/x-ndjson")
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    handler.close_connection = True
+                    for line in response.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        data = json.loads(raw)
+                        if not data.get("choices") and not data.get("error"):
+                            continue
+                        packet = ollama_response(path, rec["id"], data, stream=True)
+                        handler.wfile.write((json.dumps(packet, ensure_ascii=False) + "\n").encode("utf-8"))
+                        handler.wfile.flush()
+        finally:
+            if str(body.get("keep_alive")) == "0":
+                eng.unload_model(force=False, expected_id=rec["id"])
 
 
 def run_local_ai_startup_hooks(config_service) -> None:

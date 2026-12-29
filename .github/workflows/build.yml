@@ -378,10 +378,10 @@ jobs:
               top_entries = {name.split("/", 1)[0] for name in zf.namelist() if name}
               names = set(zf.namelist())
 
-          expected_top = {"MTools.exe", "portable", "Data", "Program"}
+          expected_top = {"MTools.exe", "portable", "compress_portable.bat", "Data", "Program"}
           if top_entries != expected_top:
               raise SystemExit(f"Unexpected zip top-level entries: {sorted(top_entries)} != {sorted(expected_top)}")
-          for required in ("MTools.exe", "portable", "Program/MTools.exe", "Program/flutter_windows.dll"):
+          for required in ("MTools.exe", "portable", "compress_portable.bat", "Program/MTools.exe", "Program/flutter_windows.dll"):
               if required not in names:
                   raise SystemExit(f"Missing required entry in portable zip: {required}")
           print(f"Verified portable zip top-level layout: {sorted(top_entries)}")
